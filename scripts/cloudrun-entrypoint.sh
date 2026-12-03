@@ -2009,8 +2009,18 @@ of_configure_compression() {
 # wordings of an edited entry -- ride in every system prompt longer before a human prunes,
 # and pruning stays the Tech Lead's call. Its own function so the build-check step runs it
 # inside the image; the test suite checks the call site.
+#
+# openfathom-meta ENG-261 (2026-12-02): the user-profile store (USER.md) has its own cap,
+# user_char_limit, upstream default 1,375. The profile was at 1,258/1,375 (91%) after a
+# prune on 2026-11-21, and a full profile makes the harness tell the model to cut entries
+# without saying so. 5,500 is the Tech Lead's number (4x the default; the agent proposed
+# 2,750), not a measured optimum. What it costs: the profile rides in every system prompt,
+# so a full one adds up to ~2,000 tokens a turn (5,500 / 2.75 chars per token). Rolling back
+# to an image without this line is NOT symmetric: a profile above 1,375 makes every profile
+# write fail until a human prunes it.
 of_configure_memory_limit() {
   hermes config set memory.memory_char_limit 11000
+  hermes config set memory.user_char_limit 5500
 }
 
 # openfathom-meta ENG-171 (2026-10-17): the primary route -- GLM-5.3 through OpenRouter, a
