@@ -938,12 +938,14 @@ of_state_snapshot_upload() {
       # and merges, at the cost of one extra round trip at shutdown.
       # CORRECTED by openfathom-meta ENG-385 (2026-12-02): this said the merge was
       # correct because "the union subsumes" the earlier tick, and that is false for a
-      # message deleted after the last tick -- the union brings it back. The memories
-      # object got the fix (of_memories_record_generation / of_memories_adopt_loop_generation);
-      # this state object deliberately did not, by the Tech Lead's decision: its loop runs
-      # every 3600s, and a deleted message coming back is the resurrection ADR-057 already
-      # accepted from another cause, while a memory entry that comes back duplicates and
-      # can break the character cap. The state object keeps the IPC-free path.
+      # message deleted after the last tick -- the union brings it back, and a message
+      # rewritten after it comes back as a second row (the merge keys on the content).
+      # The memories object got the fix (of_memories_record_generation /
+      # of_memories_adopt_loop_generation); this state object deliberately did not, by the
+      # Tech Lead's decision of 2026-12-02 (its loop runs every 3600s, and a memory entry
+      # that comes back can also break the character cap). NOT measured: whether the
+      # duplicated state.db rows seen since 2026-11-21 (openfathom-meta of-13.md §110.7)
+      # come from this path. The state object keeps the IPC-free path until that is known.
       if [[ "$merged" -eq 0 ]]; then
         of_state_generation="$(of_gcs_read_generation "$HERMES_STATE_BUCKET" "$HERMES_STATE_OBJECT" "$tok")"
       fi
@@ -1274,7 +1276,11 @@ of_memories_record_generation() {
 of_memories_adopt_loop_generation() {
   local f g; f="$(of_memories_generation_file)"
   if [[ ! -e "$f" ]]; then
-    echo "[of-memories] final flush: generation ${of_memories_generation:-0} from boot -- no periodic upload recorded (ENG-385)"
+    if [[ "${of_memories_generation:-0}" == "0" ]]; then
+      echo "[of-memories] final flush: generation 0 -- forgotten (ENG-373) or no object yet; the flush will merge (ENG-385)"
+    else
+      echo "[of-memories] final flush: generation ${of_memories_generation} from boot -- no first-attempt periodic upload recorded (ENG-385)"
+    fi
     return 0
   fi
   g="$(cat "$f" 2>/dev/null || true)"
@@ -1349,9 +1355,12 @@ of_memories_restore() {
 # two instances that each ADD; it does not hold for one instance that REMOVES or rewrites
 # an entry after its own last tick -- the union with that tick brings the old entry back.
 # Every shutdown hit this path (the final flush started from the boot generation and
-# always 412ed). A successful upload now records its generation for the final flush
-# (of_memories_record_generation), so the flush targets this instance's own last tick and
-# replaces it instead of merging with it.
+# always 412ed). A successful FIRST-attempt upload now records its generation for the
+# final flush (of_memories_record_generation), so the flush targets this instance's own
+# last tick and replaces it instead of merging with it. An upload that only succeeded
+# after a merge removes the file instead: what it sent is $stage, which holds the union,
+# while memories/ does not -- replacing it with memories/ would drop the live-only entries,
+# so the flush merges, as before.
 of_memories_write_with_merge_retry() {
   local mem_dir="$1" tarball="$2" tok="$3"
   local max_attempts="$OF_STATE_MERGE_MAX_ATTEMPTS"
@@ -1375,8 +1384,10 @@ of_memories_write_with_merge_retry() {
       of_memories_generation="$(of_gcs_read_generation "$HERMES_STATE_BUCKET" "$HERMES_MEMORIES_OBJECT" "$tok")"
       # ENG-385: the loop runs in a subshell, so the assignment above never reaches the
       # parent shell's final flush; a file does.
-      if [[ "$of_memories_generation" =~ ^[1-9][0-9]*$ ]]; then
+      if [[ "$attempt" -eq 1 && "$of_memories_generation" =~ ^[1-9][0-9]*$ ]]; then
         of_memories_record_generation "$of_memories_generation"
+      else
+        rm -f "$(of_memories_generation_file)" 2>/dev/null || true
       fi
       return 0
     fi
@@ -2078,9 +2089,12 @@ of_configure_compression() {
 # prune on 2026-11-21, and a full profile makes the harness tell the model to cut entries
 # without saying so. 5,500 is the Tech Lead's number (4x the default; the agent proposed
 # 2,750), not a measured optimum. What it costs: the profile rides in every system prompt,
-# so a full one adds up to ~2,000 tokens a turn (5,500 / 2.75 chars per token). Rolling back
-# to an image without this line is NOT symmetric: a profile above 1,375 makes every profile
-# write fail until a human prunes it.
+# so a full one is ~2,000 tokens a turn, ~1,500 more than a full profile under the old cap
+# ((5,500 - 1,375) / 2.75 chars per token -- the ratio is upstream's comment, an estimate).
+# Rolling back to an image without this line is NOT symmetric: with a profile above 1,375,
+# every add is refused and the harness tells the model to remove or shorten entries itself
+# (tools/memory_tool_store.py, _add_overflow; deletions still go through), so the Sonda
+# prunes her own profile silently. Measure and prune it BEFORE such a rollback.
 of_configure_memory_limit() {
   hermes config set memory.memory_char_limit 11000
   hermes config set memory.user_char_limit 5500

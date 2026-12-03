@@ -193,7 +193,10 @@ jobs:
       # ADR-055 (2026-07-25, two days earlier) had already considered and
       # rejected this same move (its "Alternativa C"): trading the fork-scope
       # asset ADR-002 protects for an upstream attribution check is "the worst
-      # available deal". ADR-055 Decision 3 stands: the check stays red,
+      # available deal". (openfathom-meta ENG-384, 2026-12-02: the check no longer runs
+      # red here -- it became a step of the upstream's `Repository guards` job, on runners
+      # this fork lacks -- so read "stays red" below as "would be red if it ran".)
+      # ADR-055 Decision 3 stands: the check stays red,
       # permanently, by construction (this fork's `main` is frozen at the
       # OF-01 bootstrap forever, so that commit's author is unmapped against
       # `origin/main` on every sync PR, forever). But Decision 4 already shows

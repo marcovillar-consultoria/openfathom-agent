@@ -2867,7 +2867,7 @@ if grep -q ': # NEUTERED' "$WORK/e385-m2.sh"; then
   ( # shellcheck disable=SC1090
     source "$WORK/e385-m2.sh"; e385_scenario )
   check "recording removed -> the flush falls back to boot and the entry came back" "1" "$(e385_object_count 'delete me')"
-  check "and the flush said so" "1" "$(grep -c 'from boot -- no periodic upload recorded' "$WORK/e385-adopt.out")"
+  check "and the flush said so" "1" "$(grep -c 'from boot -- no first-attempt periodic upload recorded' "$WORK/e385-adopt.out")"
 else
   bad "ENG-385 record mutant did not apply -- a mutant that does not mutate proves nothing"
 fi
@@ -2923,11 +2923,84 @@ else
 fi
 
 echo "== case: ENG-385 -- a failed write warns and never aborts the loop =="
-export OF_MEMORIES_GENERATION_FILE="$WORK/no-such-dir/gen"
+E385_RO="$WORK/e385-readonly"; rm -rf "$E385_RO"; mkdir -p "$E385_RO"; chmod 500 "$E385_RO"
+export OF_MEMORIES_GENERATION_FILE="$E385_RO/gen"
 out="$( ( set -e; of_memories_record_generation 99; echo "returned" ) 2>&1 )"
 check "the write failure warns" "1" "$(echo "$out" | grep -c 'WARN: could not record generation 99')"
 check "and returns 0 under set -e" "1" "$(echo "$out" | grep -c '^returned$')"
-check "and leaves no temp file behind" "0" "$(ls "$WORK"/no-such-dir 2>/dev/null | wc -l)"
+check "and leaves nothing in the (existing, read-only) directory" "0" "$(ls -A "$E385_RO" | wc -l)"
+chmod 700 "$E385_RO"
+
+echo "== case: ENG-385 -- the default path is outside memories/ =="
+check "with no override, the file is \${TMPDIR:-/tmp}/of-memories-generation" "${TMPDIR:-/tmp}/of-memories-generation" \
+  "$( unset OF_MEMORIES_GENERATION_FILE; HERMES_HOME=/opt/data; of_memories_generation_file )"
+
+echo "== case: ENG-385 -- an upload that only succeeded after a merge does not record =="
+e385_setup "$WORK/e385-merge-home"
+mk_memories_tarball "$WORK/e385-merge-live2.tar.gz" 3 "MEMORY.md" "keep me" "delete me" "live-only entry"
+cas_enable 80 "$WORK/e385-merge-live2.tar.gz"
+printf '77\n' > "$OF_MEMORIES_GENERATION_FILE"; of_memories_generation=77
+( of_memories_snapshot >/dev/null 2>&1 )
+check "the merged upload removed the file, so the flush will merge" "absent" \
+  "$([[ -e "$OF_MEMORIES_GENERATION_FILE" ]] && echo present || echo absent)"
+check "and the live-only entry reached the object" "1" "$(e385_object_count 'live-only entry')"
+of_memories_adopt_loop_generation > "$WORK/e385-adopt.out" 2>&1
+of_memories_snapshot > "$WORK/e385-flush.out" 2>&1
+check "the final flush merged instead of replacing" "1" "$(grep -c 'changed since last read' "$WORK/e385-flush.out")"
+check "and the live-only entry survived the flush" "1" "$(e385_object_count 'live-only entry')"
+
+echo "== MUTANT: ENG-385 -- a merged upload records its generation too =="
+extract_one_fn "$WORK/e385-m5.sh" of_memories_write_with_merge_retry 's|\[\[ "\$attempt" -eq 1 && |[[ |'
+if ! grep -q '"\$attempt" -eq 1 &&' "$WORK/e385-m5.sh"; then
+  e385_setup "$WORK/e385-m5-home"
+  mk_memories_tarball "$WORK/e385-m5-live2.tar.gz" 3 "MEMORY.md" "keep me" "delete me" "live-only entry"
+  cas_enable 80 "$WORK/e385-m5-live2.tar.gz"
+  ( # shellcheck disable=SC1090
+    source "$WORK/e385-m5.sh"
+    printf '77\n' > "$OF_MEMORIES_GENERATION_FILE"; of_memories_generation=77
+    ( of_memories_snapshot >/dev/null 2>&1 )
+    of_memories_adopt_loop_generation >/dev/null 2>&1
+    of_memories_snapshot >/dev/null 2>&1 )
+  check "attempt guard removed -> the flush replaced the object and the live-only entry is gone" "0" "$(e385_object_count 'live-only entry')"
+else
+  bad "ENG-385 attempt-guard mutant did not apply -- a mutant that does not mutate proves nothing"
+fi
+
+echo "== case: ENG-385 -- the tick in flight at SIGTERM (the loop exits before recording) =="
+e385_setup "$WORK/e385-flight-home"
+printf '78\n' > "$OF_MEMORIES_GENERATION_FILE"   # the last recorded tick
+cas_enable 79 "$WORK/e385-live-e385-flight-home.tar.gz"  # the in-flight tick moved it to 79
+of_memories_generation=77
+of_memories_adopt_loop_generation >/dev/null 2>&1
+of_memories_snapshot > "$WORK/e385-flush.out" 2>&1
+check "the flush 412s once and merges (the legitimate case, not a defect)" "1" "$(grep -c 'changed since last read' "$WORK/e385-flush.out")"
+check "and still lands" "1" "$(grep -c 'snapshot uploaded' "$WORK/e385-flush.out")"
+
+echo "== case: ENG-385 -- the fix is WIRED: both final flushes adopt first =="
+e385_wired() { # e385_wired <entrypoint> -> how many times the adoption immediately precedes the snapshot
+  awk '{ if (prev ~ /^ *of_memories_adopt_loop_generation$/ && $0 ~ /^ *of_memories_snapshot$/) n++; prev=$0 } END { print n+0 }' "$1"
+}
+check "of_on_term and the normal-exit path both adopt right before the snapshot" "2" "$(e385_wired "$ENTRYPOINT")"
+sed '/^ *of_memories_adopt_loop_generation$/d' "$ENTRYPOINT" > "$WORK/e385-unwired.sh"
+check "MUTANT: the calls removed -> the wiring check sees 0 (proves it can fail)" "0" "$(e385_wired "$WORK/e385-unwired.sh")"
+awk '/^ *of_memories_adopt_loop_generation$/ { held=$0; next } { print } held && /^ *of_memories_snapshot$/ { print held; held="" }' "$ENTRYPOINT" > "$WORK/e385-after.sh"
+check "MUTANT: the calls moved after the snapshot -> the wiring check sees 0" "0" "$(e385_wired "$WORK/e385-after.sh")"
+
+echo "== MUTANT: ENG-385 -- the boot does not remove a previous boot's file =="
+extract_one_fn "$WORK/e385-m6.sh" of_memories_restore '/^  rm -f "\$(of_memories_generation_file)"/d'
+if ! grep -q '^  rm -f "\$(of_memories_generation_file)"' "$WORK/e385-m6.sh"; then
+  reset_stub
+  export OF_MEMORIES_GENERATION_FILE="$WORK/e385-domain-gen"
+  export HERMES_HOME="$WORK/e385-m6-home"; rm -rf "$HERMES_HOME"; mkdir -p "$HERMES_HOME/memories"
+  printf '55\n' > "$OF_MEMORIES_GENERATION_FILE"
+  ( unset of_state_restore_failed
+    # shellcheck disable=SC1090
+    source "$WORK/e385-m6.sh"; of_memories_restore >/dev/null 2>&1 )
+  check "boot removal dropped (and no ENG-373 forget) -> the old file survives" "present" \
+    "$([[ -e "$OF_MEMORIES_GENERATION_FILE" ]] && echo present || echo absent)"
+else
+  bad "ENG-385 boot-removal mutant did not apply -- a mutant that does not mutate proves nothing"
+fi
 unset OF_MEMORIES_GENERATION_FILE HERMES_HOME HERMES_MEMORIES_OBJECT
 
 echo
