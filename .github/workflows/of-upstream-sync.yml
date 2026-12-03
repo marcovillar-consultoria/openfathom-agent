@@ -193,7 +193,10 @@ jobs:
       # ADR-055 (2026-07-25, two days earlier) had already considered and
       # rejected this same move (its "Alternativa C"): trading the fork-scope
       # asset ADR-002 protects for an upstream attribution check is "the worst
-      # available deal". ADR-055 Decision 3 stands: the check stays red,
+      # available deal". (openfathom-meta ENG-384, 2026-12-02: the check no longer runs
+      # red here -- it became a step of the upstream's `Repository guards` job, on runners
+      # this fork lacks -- so read "stays red" below as "would be red if it ran".)
+      # ADR-055 Decision 3 stands: the check stays red,
       # permanently, by construction (this fork's `main` is frozen at the
       # OF-01 bootstrap forever, so that commit's author is unmapped against
       # `origin/main` on every sync PR, forever). But Decision 4 already shows
@@ -210,18 +213,18 @@ jobs:
       # not the known false-positive, and must not be waved through as "the
       # usual check-attribution red".
       #
-      # The `ci_review`/`mcp_catalog` warning below reuses
-      # `scripts/ci/classify_changes.py` -- the SAME classifier `ci.yml`'s
-      # `detect` job runs to decide whether the `ci-reviewed` label is required
-      # -- rather than re-deriving the path rules here, so the two can't drift
-      # apart. Deliberately NOT included: the supply-chain critical-pattern scan
-      # (`supply-chain-audit.yml`'s "Scan PR for critical supply chain risks"),
-      # because that logic lives inline in the workflow, not in an importable
-      # script, and re-implementing it here would be exactly the duplication
-      # this reuse is trying to avoid. This warning is a hint, never applies the
-      # label itself: `ci-reviewed` means a human opted in after looking, and
-      # pre-checking it from automation would erase the one case (a sync that
-      # itself edits a workflow/action) the label exists to catch.
+      # openfathom-meta ENG-384 (2026-12-02): two notes this step used to write had gone
+      # stale. (1) check-attribution is no longer a job of its own: the upstream folded it
+      # into the `Repository guards` job (.github/workflows/ci.yaml), which runs on
+      # `blacksmith-*` runners this fork does not have, so it comes out SKIPPED or absent
+      # (#88, #89, #92, #95) instead of red; the note says so, and keeps the ADR-055 reading
+      # for the day it runs. (2) The CI-sensitive warning read `ci_review`/`mcp_catalog`
+      # from scripts/ci/classify_changes.py, keys the upstream stopped emitting in
+      # 059efe8b29 (2026-10-02, the `ci-reviewed` label gate replaced by CODEOWNERS): the
+      # variables came out empty and the warning died without an error. It is replaced by
+      # the read the runbook actually asks for (openfathom-runbooks
+      # docs/sync/upstream-sync-strategy.md §4.1 step 3), printed with this run's window
+      # filled in -- always, because its absence was never evidence of anything.
       - name: Push sync branch
         if: steps.rebase.outputs.conflict == 'false'
         env:
@@ -235,9 +238,8 @@ jobs:
           repo_url="${{ github.server_url }}/${{ github.repository }}"
           run_url="${repo_url}/actions/runs/${{ github.run_id }}"
 
-          classify=$(git diff --name-only "cloudrun..${{ steps.rebase.outputs.branch }}" | python3 scripts/ci/classify_changes.py)
-          ci_review=$(echo "$classify" | grep '^ci_review=' | cut -d= -f2)
-          mcp_catalog=$(echo "$classify" | grep '^mcp_catalog=' | cut -d= -f2)
+          base_sha=$(git rev-parse --short cloudrun)
+          sync_branch="${{ steps.rebase.outputs.branch }}"
 
           if scope_report=$(python3 scripts/validate-fork-scope.py upstream/main 2>&1); then
             scope_ok=true
@@ -260,7 +262,7 @@ jobs:
           if [ "$scope_ok" = "true" ]; then
             lines+=(
               ""
-              "ℹ️ \`Check contributors / check-attribution\` is expected to fail here (ADR-055 Decision 3) -- mechanically confirmed this run: \`validate-fork-scope.py upstream/main\` reports the diff stays inside the 8-file allow-list, so this is the known, permanent, structural false-positive (this fork's \`main\` is frozen at the OF-01 bootstrap, so its author is unmapped against \`origin/main\` on every sync, by construction). Safe to merge red on this check alone. Do not add \`contributors/emails/\` mapping files to silence it -- that itself violates ADR-002's fork scope (rejected twice: ADR-055 2026-07-25, and again 2026-07-27)."
+              "ℹ️ Scope mechanically confirmed this run: \`validate-fork-scope.py upstream/main\` reports the diff stays inside the 8-file allow-list. \`check-attribution\` is now a step of the upstream's \`Repository guards\` job, which runs on \`blacksmith-*\` runners this fork does not have, so expect it SKIPPED or absent. If it ever does run and goes red on this alone, it is the known structural false-positive of ADR-055 Decision 3 (this fork's \`main\` is frozen at the OF-01 bootstrap): safe to merge on that check alone. Do not add \`contributors/emails/\` mapping files to silence it -- that violates ADR-002's fork scope (rejected twice: ADR-055 2026-07-25, and again 2026-07-27)."
             )
           else
             lines+=(
@@ -271,12 +273,16 @@ jobs:
               '```'
             )
           fi
-          if [ "$ci_review" = "true" ] || [ "$mcp_catalog" = "true" ]; then
-            lines+=(
-              ""
-              "⚠️ this sync touches CI-sensitive and/or MCP-catalog file(s) (classify_changes.py: ci_review=${ci_review}, mcp_catalog=${mcp_catalog}) -- read the diff before deciding whether \`ci-reviewed\` applies. Not applied automatically."
-            )
-          fi
+          lines+=(
+            ""
+            "🔍 Read \`.github/\` before merging (openfathom-runbooks \`docs/sync/upstream-sync-strategy.md\` §4.1 step 3): upstream workflows run on this fork, and the scope check only proves none of the CI change is ours. From a clone with this branch fetched:"
+            '```'
+            "git diff ${base_sha}..origin/${sync_branch} -- .github/ | grep -n -E '^\+.*(schedule:|cron:|permissions:|: write|pull_request_target|workflow_run|secrets\.|runs-on: (ubuntu|windows|macos)|runner: *(ubuntu|windows|macos))'"
+            "git diff --name-status ${base_sha}..origin/${sync_branch} -- .github/workflows/ | grep -E '^[AD]'"
+            "git diff -M ${base_sha}..origin/${sync_branch} -- .github/workflows/ | grep -n -E '^[-+].*github\.repository *=='"
+            '```'
+            "A job that triggers on its own (schedule, push, workflow_run) without the \`github.repository\` guard is the case to investigate before merging. The rest of the read (renames, guard counts per file) is in the runbook."
+          )
           # openfathom-meta ENG-239. Every sync branch is cut fresh from `cloudrun`, so an
           # open sync PR from an EARLIER date carries nothing this one lacks: it is
           # superseded, and is closed below -- AFTER this run's PR exists, so there is never

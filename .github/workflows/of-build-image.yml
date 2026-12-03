@@ -225,9 +225,13 @@ jobs:
           want("telegram show_reasoning", dig("display", "platforms", "telegram", "show_reasoning"), False)
           # openfathom-meta ENG-349: an int, which is what agent/agent_init.py's _positive_int reads.
           want("compression.threshold_tokens", dig("compression", "threshold_tokens"), 150000)
-          # openfathom-meta ENG-261: an int, read by MemoryStore via mem_config.get (agent/agent_init.py:1197).
+          # openfathom-meta ENG-261: an int, read by MemoryStore via mem_config.get (agent/agent_init.py:1180-1181 after the 2026-11-30 sync).
           want("memory.memory_char_limit", dig("memory", "memory_char_limit"), 11000)
           want("memory.memory_char_limit is an int", type(dig("memory", "memory_char_limit")).__name__, "int")
+          # openfathom-meta ENG-261 (2026-12-02): an int too -- agent/agent_init.py builds the memory
+          # store inside suppress(Exception), so a non-int would switch memory off silently.
+          want("memory.user_char_limit", dig("memory", "user_char_limit"), 5500)
+          want("memory.user_char_limit is an int", type(dig("memory", "user_char_limit")).__name__, "int")
           if sys.argv[1] == "openrouter":
               want("z-ai/glm-5.3 resolves to low", resolve_reasoning_config(cfg, "z-ai/glm-5.3"), {"enabled": True, "effort": "low"})
               want("provider_routing", cfg.get("provider_routing"), {"only": ["together"], "data_collection": "deny"})

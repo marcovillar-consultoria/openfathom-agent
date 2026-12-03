@@ -39,7 +39,7 @@ extract_fns() { # extract_fns <dest> [sed-mutation]
   local dest="$1" mutation="${2:-}"
   : > "$dest"
   local fn
-  for fn in of_state_read_local_epoch of_state_tarball_epoch of_state_messages_superset of_state_try_promote of_state_merge_messages of_state_snapshot_upload of_state_snapshot of_state_sync_loop of_gcs_read_generation of_memory_union of_memories_tarball_epoch of_memories_restore of_memories_snapshot of_memories_write_with_merge_retry of_memories_sync_loop of_safe_extract of_state_restore_failed of_memories_forget_generation of_state_restore; do
+  for fn in of_state_read_local_epoch of_state_tarball_epoch of_state_messages_superset of_state_try_promote of_state_merge_messages of_state_snapshot_upload of_state_snapshot of_state_sync_loop of_gcs_read_generation of_memory_union of_memories_tarball_epoch of_memories_restore of_memories_snapshot of_memories_write_with_merge_retry of_memories_sync_loop of_safe_extract of_state_restore_failed of_memories_forget_generation of_state_restore of_memories_generation_file of_memories_record_generation of_memories_adopt_loop_generation; do
     awk -v f="$fn" '$0 ~ "^"f"\\(\\) \\{" {p=1} p {print} p && /^\}$/ {exit}' "$ENTRYPOINT" >> "$dest"
     echo >> "$dest"
   done
@@ -2808,6 +2808,200 @@ m373_file "the lock moved below of_state_restore (ENG-362)" "$WORK/m-lock-moved.
 sed -e 's/^  \[\[ -n "\${of_state_restore_failed:-}" \]\] || of_state_epoch=/  of_state_epoch=/' \
     -e 's/^            os.unlink(path)$/            pass/' "$ENTRYPOINT" > "$WORK/m-epoch-and-cleanup.sh"
 m373_file "a failed restore reads the epoch back from what it half-extracted (cleanup also off)" "$WORK/m-epoch-and-cleanup.sh" probe_partial
+
+# ---------------------------------------------------------------------------
+# openfathom-meta ENG-385: the final memories flush used to start from the BOOT generation,
+# because the sync loop advances its own copy in a subshell. It always got a 412, unioned
+# this instance's own last tick back in, and an entry deleted after that tick came back.
+# ---------------------------------------------------------------------------
+e385_object_count() { # e385_object_count <entry> -- how many times the live object holds it
+  local d; d="$(mktemp -d -p "$WORK")"
+  tar xzf "$CAS_LIVE" -C "$d" 2>/dev/null || { echo -1; return 0; }
+  mem_file_entries "$d/MEMORY.md" | grep -cx -- "$1" || true
+}
+e385_setup() { # e385_setup <home> -- two entries locally and in the object, generation 77
+  reset_stub
+  rm -rf "$1"; mkdir -p "$1/memories"
+  mk_mem_file "$1/memories" "MEMORY.md" "keep me" "delete me"
+  export HERMES_HOME="$1"
+  export HERMES_MEMORIES_OBJECT="memories.tar.gz"
+  export OF_MEMORIES_GENERATION_FILE="$WORK/e385-gen-$(basename "$1")"
+  rm -f "$OF_MEMORIES_GENERATION_FILE"
+  mk_memories_tarball "$WORK/e385-live-$(basename "$1").tar.gz" 3 "MEMORY.md" "keep me" "delete me"
+  cas_enable 77 "$WORK/e385-live-$(basename "$1").tar.gz"
+  of_memories_generation=77; of_state_epoch=3
+}
+e385_scenario() { # tick in a subshell (the loop), delete an entry, then the parent's final flush
+  ( of_memories_snapshot >/dev/null 2>&1 )
+  mk_mem_file "$HERMES_HOME/memories" "MEMORY.md" "keep me"
+  of_memories_adopt_loop_generation > "$WORK/e385-adopt.out" 2>&1
+  of_memories_snapshot > "$WORK/e385-flush.out" 2>&1
+}
+
+echo "== case: ENG-385 -- an entry deleted after the last tick stays deleted =="
+e385_setup "$WORK/e385-home"
+e385_scenario
+check "the flush adopted the tick's generation (78) from the file" "1" "$(grep -c 'generation 78 from file -- the sync loop' "$WORK/e385-adopt.out")"
+check "and its own 200 recorded the next one (79)" "79" "$(cat "$OF_MEMORIES_GENERATION_FILE")"
+check "the final flush did not 412 into a merge" "0" "$(grep -c 'changed since last read' "$WORK/e385-flush.out")"
+check "the deleted entry is NOT back in the object" "0" "$(e385_object_count 'delete me')"
+check "the kept entry is still in the object" "1" "$(e385_object_count 'keep me')"
+check "the generation file is outside memories/, so it never rides in the tarball" "0" \
+  "$(tar tzf "$CAS_LIVE" | grep -c 'of-memories-generation' || true)"
+
+echo "== MUTANT: ENG-385 -- the flush ignores the file (the code before the fix) =="
+extract_one_fn "$WORK/e385-m1.sh" of_memories_adopt_loop_generation 's|    of_memories_generation="\$g"|    : # NEUTERED|'
+if grep -q ': # NEUTERED' "$WORK/e385-m1.sh"; then
+  e385_setup "$WORK/e385-m1-home"
+  ( # shellcheck disable=SC1090
+    source "$WORK/e385-m1.sh"; e385_scenario )
+  check "adoption removed -> the deleted entry came back (the defect, reproduced)" "1" "$(e385_object_count 'delete me')"
+else
+  bad "ENG-385 adoption mutant did not apply -- a mutant that does not mutate proves nothing"
+fi
+
+echo "== MUTANT: ENG-385 -- the loop never records its generation =="
+extract_one_fn "$WORK/e385-m2.sh" of_memories_write_with_merge_retry 's|^        of_memories_record_generation "\$of_memories_generation"$|        : # NEUTERED|'
+if grep -q ': # NEUTERED' "$WORK/e385-m2.sh"; then
+  e385_setup "$WORK/e385-m2-home"
+  ( # shellcheck disable=SC1090
+    source "$WORK/e385-m2.sh"; e385_scenario )
+  check "recording removed -> the flush falls back to boot and the entry came back" "1" "$(e385_object_count 'delete me')"
+  check "and the flush said so" "1" "$(grep -c 'from boot -- no first-attempt periodic upload recorded' "$WORK/e385-adopt.out")"
+else
+  bad "ENG-385 record mutant did not apply -- a mutant that does not mutate proves nothing"
+fi
+
+echo "== case: ENG-385 -- what the file may hold (input domain) =="
+export OF_MEMORIES_GENERATION_FILE="$WORK/e385-domain-gen"
+e385_adopt() { # e385_adopt <file content or ABSENT> -> the generation adopted (boot is 42)
+  rm -f "$OF_MEMORIES_GENERATION_FILE"
+  [[ "$1" == "ABSENT" ]] || printf '%b' "$1" > "$OF_MEMORIES_GENERATION_FILE"
+  of_memories_generation=42
+  ( set -e; of_memories_adopt_loop_generation >/dev/null 2>&1; echo "$of_memories_generation" )
+}
+check "absent file -> the boot generation" "42" "$(e385_adopt ABSENT)"
+check "empty file -> the boot generation" "42" "$(e385_adopt '')"
+check "non-numeric -> the boot generation" "42" "$(e385_adopt 'abc\n')"
+check "zero -> the boot generation" "42" "$(e385_adopt '0\n')"
+check "a newline inside the number -> the boot generation" "42" "$(e385_adopt '12\n3\n')"
+check "extra trailing newlines -> still the number" "88" "$(e385_adopt '88\n\n\n')"
+check "a valid generation -> adopted" "91" "$(e385_adopt '91\n')"
+check "an unreadable file warns instead of staying quiet" "1" \
+  "$(rm -f "$OF_MEMORIES_GENERATION_FILE"; printf 'abc' > "$OF_MEMORIES_GENERATION_FILE"; of_memories_adopt_loop_generation 2>&1 | grep -c 'WARN: final flush: unreadable generation file')"
+
+echo "== MUTANT: ENG-385 -- the adoption accepts anything =="
+extract_one_fn "$WORK/e385-m3.sh" of_memories_adopt_loop_generation 's|\^\[1-9\]\[0-9\]\*\$|.*|'
+if ! grep -q '\^\[1-9\]\[0-9\]\*\$' "$WORK/e385-m3.sh"; then
+  out="$( # shellcheck disable=SC1090
+    source "$WORK/e385-m3.sh"; e385_adopt 'abc\n')"
+  check "validation removed -> garbage becomes the generation (proves the check is load-bearing)" "abc" "$out"
+else
+  bad "ENG-385 validation mutant did not apply -- a mutant that does not mutate proves nothing"
+fi
+
+echo "== case: ENG-385 -- a previous boot's file and a forgotten generation =="
+reset_stub
+export HERMES_HOME="$WORK/e385-boot-home"; rm -rf "$HERMES_HOME"; mkdir -p "$HERMES_HOME/memories"
+printf '55\n' > "$OF_MEMORIES_GENERATION_FILE"
+of_memories_restore >/dev/null 2>&1
+check "the boot removes a previous boot's generation file" "absent" "$([[ -e "$OF_MEMORIES_GENERATION_FILE" ]] && echo present || echo absent)"
+printf '56\n' > "$OF_MEMORIES_GENERATION_FILE"
+of_memories_forget_generation >/dev/null 2>&1
+check "forgetting the generation (ENG-373) removes the file too" "absent" "$([[ -e "$OF_MEMORIES_GENERATION_FILE" ]] && echo present || echo absent)"
+
+echo "== MUTANT: ENG-385 -- forgetting the generation leaves the file =="
+extract_one_fn "$WORK/e385-m4.sh" of_memories_forget_generation '/rm -f "\$(of_memories_generation_file)"/d'
+if ! grep -q 'of_memories_generation_file' "$WORK/e385-m4.sh"; then
+  printf '57\n' > "$OF_MEMORIES_GENERATION_FILE"
+  ( # shellcheck disable=SC1090
+    source "$WORK/e385-m4.sh"; of_memories_forget_generation >/dev/null 2>&1 )
+  check "removal dropped -> the file survives the forget (proves the rm is load-bearing)" "present" \
+    "$([[ -e "$OF_MEMORIES_GENERATION_FILE" ]] && echo present || echo absent)"
+else
+  bad "ENG-385 forget mutant did not apply -- a mutant that does not mutate proves nothing"
+fi
+
+echo "== case: ENG-385 -- a failed write warns and never aborts the loop =="
+E385_RO="$WORK/e385-readonly"; rm -rf "$E385_RO"; mkdir -p "$E385_RO"; chmod 500 "$E385_RO"
+export OF_MEMORIES_GENERATION_FILE="$E385_RO/gen"
+out="$( ( set -e; of_memories_record_generation 99; echo "returned" ) 2>&1 )"
+check "the write failure warns" "1" "$(echo "$out" | grep -c 'WARN: could not record generation 99')"
+check "and returns 0 under set -e" "1" "$(echo "$out" | grep -c '^returned$')"
+check "and leaves nothing in the (existing, read-only) directory" "0" "$(ls -A "$E385_RO" | wc -l)"
+chmod 700 "$E385_RO"
+
+echo "== case: ENG-385 -- the default path is outside memories/ =="
+check "with no override, the file is \${TMPDIR:-/tmp}/of-memories-generation" "${TMPDIR:-/tmp}/of-memories-generation" \
+  "$( unset OF_MEMORIES_GENERATION_FILE; HERMES_HOME=/opt/data; of_memories_generation_file )"
+
+echo "== case: ENG-385 -- an upload that only succeeded after a merge does not record =="
+e385_setup "$WORK/e385-merge-home"
+mk_memories_tarball "$WORK/e385-merge-live2.tar.gz" 3 "MEMORY.md" "keep me" "delete me" "live-only entry"
+cas_enable 80 "$WORK/e385-merge-live2.tar.gz"
+printf '77\n' > "$OF_MEMORIES_GENERATION_FILE"; of_memories_generation=77
+( of_memories_snapshot >/dev/null 2>&1 )
+check "the merged upload removed the file, so the flush will merge" "absent" \
+  "$([[ -e "$OF_MEMORIES_GENERATION_FILE" ]] && echo present || echo absent)"
+check "and the live-only entry reached the object" "1" "$(e385_object_count 'live-only entry')"
+of_memories_adopt_loop_generation > "$WORK/e385-adopt.out" 2>&1
+of_memories_snapshot > "$WORK/e385-flush.out" 2>&1
+check "the final flush merged instead of replacing" "1" "$(grep -c 'changed since last read' "$WORK/e385-flush.out")"
+check "and the live-only entry survived the flush" "1" "$(e385_object_count 'live-only entry')"
+
+echo "== MUTANT: ENG-385 -- a merged upload records its generation too =="
+extract_one_fn "$WORK/e385-m5.sh" of_memories_write_with_merge_retry 's|\[\[ "\$attempt" -eq 1 && |[[ |'
+if ! grep -q '"\$attempt" -eq 1 &&' "$WORK/e385-m5.sh"; then
+  e385_setup "$WORK/e385-m5-home"
+  mk_memories_tarball "$WORK/e385-m5-live2.tar.gz" 3 "MEMORY.md" "keep me" "delete me" "live-only entry"
+  cas_enable 80 "$WORK/e385-m5-live2.tar.gz"
+  ( # shellcheck disable=SC1090
+    source "$WORK/e385-m5.sh"
+    printf '77\n' > "$OF_MEMORIES_GENERATION_FILE"; of_memories_generation=77
+    ( of_memories_snapshot >/dev/null 2>&1 )
+    of_memories_adopt_loop_generation >/dev/null 2>&1
+    of_memories_snapshot >/dev/null 2>&1 )
+  check "attempt guard removed -> the flush replaced the object and the live-only entry is gone" "0" "$(e385_object_count 'live-only entry')"
+else
+  bad "ENG-385 attempt-guard mutant did not apply -- a mutant that does not mutate proves nothing"
+fi
+
+echo "== case: ENG-385 -- the tick in flight at SIGTERM (the loop exits before recording) =="
+e385_setup "$WORK/e385-flight-home"
+printf '78\n' > "$OF_MEMORIES_GENERATION_FILE"   # the last recorded tick
+cas_enable 79 "$WORK/e385-live-e385-flight-home.tar.gz"  # the in-flight tick moved it to 79
+of_memories_generation=77
+of_memories_adopt_loop_generation >/dev/null 2>&1
+of_memories_snapshot > "$WORK/e385-flush.out" 2>&1
+check "the flush 412s once and merges (the legitimate case, not a defect)" "1" "$(grep -c 'changed since last read' "$WORK/e385-flush.out")"
+check "and still lands" "1" "$(grep -c 'snapshot uploaded' "$WORK/e385-flush.out")"
+
+echo "== case: ENG-385 -- the fix is WIRED: both final flushes adopt first =="
+e385_wired() { # e385_wired <entrypoint> -> how many times the adoption immediately precedes the snapshot
+  awk '{ if (prev ~ /^ *of_memories_adopt_loop_generation$/ && $0 ~ /^ *of_memories_snapshot$/) n++; prev=$0 } END { print n+0 }' "$1"
+}
+check "of_on_term and the normal-exit path both adopt right before the snapshot" "2" "$(e385_wired "$ENTRYPOINT")"
+sed '/^ *of_memories_adopt_loop_generation$/d' "$ENTRYPOINT" > "$WORK/e385-unwired.sh"
+check "MUTANT: the calls removed -> the wiring check sees 0 (proves it can fail)" "0" "$(e385_wired "$WORK/e385-unwired.sh")"
+awk '/^ *of_memories_adopt_loop_generation$/ { held=$0; next } { print } held && /^ *of_memories_snapshot$/ { print held; held="" }' "$ENTRYPOINT" > "$WORK/e385-after.sh"
+check "MUTANT: the calls moved after the snapshot -> the wiring check sees 0" "0" "$(e385_wired "$WORK/e385-after.sh")"
+
+echo "== MUTANT: ENG-385 -- the boot does not remove a previous boot's file =="
+extract_one_fn "$WORK/e385-m6.sh" of_memories_restore '/^  rm -f "\$(of_memories_generation_file)"/d'
+if ! grep -q '^  rm -f "\$(of_memories_generation_file)"' "$WORK/e385-m6.sh"; then
+  reset_stub
+  export OF_MEMORIES_GENERATION_FILE="$WORK/e385-domain-gen"
+  export HERMES_HOME="$WORK/e385-m6-home"; rm -rf "$HERMES_HOME"; mkdir -p "$HERMES_HOME/memories"
+  printf '55\n' > "$OF_MEMORIES_GENERATION_FILE"
+  ( unset of_state_restore_failed
+    # shellcheck disable=SC1090
+    source "$WORK/e385-m6.sh"; of_memories_restore >/dev/null 2>&1 )
+  check "boot removal dropped (and no ENG-373 forget) -> the old file survives" "present" \
+    "$([[ -e "$OF_MEMORIES_GENERATION_FILE" ]] && echo present || echo absent)"
+else
+  bad "ENG-385 boot-removal mutant did not apply -- a mutant that does not mutate proves nothing"
+fi
+unset OF_MEMORIES_GENERATION_FILE HERMES_HOME HERMES_MEMORIES_OBJECT
 
 echo
 echo "passed: $pass   failed: $fail"
