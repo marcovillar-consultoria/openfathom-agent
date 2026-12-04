@@ -266,7 +266,9 @@ jobs:
   # may not add a script (scripts/validate-fork-scope.py), so this job does not test a
   # copy: it reads THIS file, takes the `run:` of the step with id `bump`, and executes
   # its Python against fixture tfvars. Editing the real step is what moves the verdict.
-  # Mutant, run when it was written: without the `prev_pat.sub` line, the real case fails.
+  # Its two mutants run inside it, built from that same code, each with a guard that the
+  # mutation applied (the test-cloudrun-entrypoint.sh rule: a mutant that does not mutate
+  # proves nothing).
   promote-bump-test:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
@@ -276,11 +278,12 @@ jobs:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
       - name: The digest bump rewrites the pin and the previous pin, and refuses otherwise
         run: |
-          python3 -m pip install --quiet pyyaml
-          python3 - <<'TEST'
+          # --target, as the ruff step above: the system interpreter stays untouched (PEP 668).
+          python3 -m pip install --quiet --target "$RUNNER_TEMP/pyyaml" 'pyyaml==6.0.2'
+          PYTHONPATH="$RUNNER_TEMP/pyyaml" python3 - <<'TEST'
           import os, pathlib, subprocess, sys, tempfile, yaml
 
-          wf = yaml.safe_load(pathlib.Path(os.environ.get("WORKFLOW", ".github/workflows/of-build-image.yml")).read_text())
+          wf = yaml.safe_load(pathlib.Path(".github/workflows/of-build-image.yml").read_text())
           steps = [s for s in wf["jobs"]["promote"]["steps"] if s.get("id") == "bump"]
           if len(steps) != 1:
               sys.exit(f"promote-bump-test: expected one step with id `bump`, found {len(steps)}")
@@ -290,20 +293,24 @@ jobs:
               end = lines.index("PY", start)
           except ValueError:
               sys.exit("promote-bump-test: the bump step has no `python3 - <<'PY'` ... `PY` block")
-          code = "\n".join(lines[start:end]) + "\n"
+          CODE = "\n".join(lines[start:end]) + "\n"
 
           IMG = "us-central1-docker.pkg.dev/openfathom-prod/openfathom-images/of-agent"
           BR = "us-central1-docker.pkg.dev/openfathom-prod/openfathom-images/of-bridges"
           A, B, C, D = ("sha256:" + h * 64 for h in "abcd")
-          HEAD = ("# >>> promote-bot: generated, do not hand-edit between these markers\n"
+          MARK = ("# >>> promote-bot: generated, do not hand-edit between these markers\n"
                   "# an older stanza\n# <<< promote-bot\n")
-          PIN = f'hermes_agent_image          = "{IMG}@{A}"\n'
-          BRIDGES = f'bridges_image               = "{BR}@{B}"\n'
-          PREV = f'hermes_agent_image_previous = "{IMG}@{C}"\n'
+          HEADER = "# --- the pins below ---\n"
+          def tfvars(pin, prev, extra=""):
+              # the layout of openfathom-infra's terraform.tfvars since ENG-401: a header, the
+              # stanza, then the three aligned assignments
+              return (HEADER + MARK + f'hermes_agent_image          = "{IMG}@{pin}"\n'
+                      f'bridges_image               = "{BR}@{B}"\n'
+                      + (f'hermes_agent_image_previous = "{prev}"\n' if prev else "") + extra)
 
-          def run(tfvars, new_digest):
+          def run(code, text, new_digest):
               with tempfile.TemporaryDirectory() as d:
-                  f = pathlib.Path(d, "terraform.tfvars"); f.write_text(tfvars)
+                  f = pathlib.Path(d, "terraform.tfvars"); f.write_text(text)
                   out = pathlib.Path(d, "out"); out.write_text("")
                   env = dict(os.environ, TFVARS=str(f), TFVAR_NAME="hermes_agent_image",
                              IMAGE_PATH=IMG, NEW_DIGEST=new_digest, IMAGE_TAG="of-test",
@@ -312,31 +319,58 @@ jobs:
                   r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
                   return r.returncode, f.read_text(), r.stdout + r.stderr
 
+          def verdicts(code):
+              """name -> passed, over the six cases."""
+              v = {}
+              honest = tfvars(A, f"{IMG}@{C}")
+              rc, txt, _ = run(code, honest, D)
+              body = txt.split("# <<< promote-bot\n", 1)[-1]
+              v["the real case moves exactly the pin and the previous pin"] = (
+                  rc == 0 and txt.startswith(HEADER) and body ==
+                  f'hermes_agent_image          = "{IMG}@{D}"\n'
+                  f'bridges_image               = "{BR}@{B}"\n'
+                  f'hermes_agent_image_previous = "{IMG}@{A}"\n')
+              for name, text in [
+                  ("a missing previous pin is refused", tfvars(A, None)),
+                  ("two previous pins are refused", tfvars(A, f"{IMG}@{C}", f'hermes_agent_image_previous = "{IMG}@{C}"\n')),
+                  ("a previous pin on another image is refused", tfvars(A, f"{BR}@{C}")),
+                  ("a previous pin inside the markers is refused",
+                   HEADER + MARK.replace("# <<<", f'hermes_agent_image_previous = "{IMG}@{C}"\n# <<<')
+                   + f'hermes_agent_image          = "{IMG}@{A}"\n'),
+              ]:
+                  rc, txt, msg = run(code, text, D)
+                  v[name] = rc != 0 and txt == text and "hermes_agent_image_previous" in msg
+              honest = tfvars(A, f"{IMG}@{C}")
+              rc, txt, _ = run(code, honest, A)
+              v["a digest already pinned changes nothing"] = rc == 0 and txt == honest
+              return v
+
           fails = []
-          def case(name, ok):
+          for name, ok in verdicts(CODE).items():
               print(("ok   " if ok else "FAIL ") + name)
               if not ok:
                   fails.append(name)
 
-          honest = HEAD + PIN + BRIDGES + PREV
-          rc, txt, msg = run(honest, D)
-          case("the real case moves the pin to the new digest", rc == 0 and f'"{IMG}@{D}"' in txt)
-          case("the real case moves the previous pin to the old digest",
-               rc == 0 and f'hermes_agent_image_previous = "{IMG}@{A}"' in txt and C not in txt)
-          case("the real case leaves the bridges pin alone", BRIDGES in txt)
-
-          for name, tf in [("a missing previous pin is refused", HEAD + PIN + BRIDGES),
-                           ("two previous pins are refused", honest + PREV),
-                           ("a previous pin on another image is refused", HEAD + PIN + BRIDGES + PREV.replace(IMG, BR))]:
-              rc, txt, msg = run(tf, D)
-              case(name, rc != 0 and txt == tf and "hermes_agent_image_previous" in msg)
-
-          rc, txt, msg = run(honest, A)
-          case("a digest already pinned changes nothing", rc == 0 and txt == honest)
+          # The mutants: each must turn at least the named case red.
+          MUTANTS = [
+              ("without the previous-pin rewrite", "text, n_rewritten = prev_pat.subn(",
+               "n_rewritten = 1; _unused = (", "the real case moves exactly the pin and the previous pin"),
+              ("without the refusal", "if n_rewritten != 1:", "if False:",
+               "a missing previous pin is refused"),
+          ]
+          for label, old, new, must_fail in MUTANTS:
+              if CODE.count(old) != 1:
+                  fails.append(f"mutant '{label}' did not apply (expected one `{old.strip()}`)")
+                  print("FAIL mutant did not apply: " + label)
+                  continue
+              got = verdicts(CODE.replace(old, new))[must_fail]
+              print(("ok   " if not got else "FAIL ") + f"mutant {label}: '{must_fail}' goes red")
+              if got:
+                  fails.append(f"mutant '{label}' survived")
 
           if fails:
-              sys.exit(f"promote-bump-test: {len(fails)} case(s) failed")
-          print("promote-bump-test: OK (7 checks over 5 cases)")
+              sys.exit(f"promote-bump-test: {len(fails)} failure(s)")
+          print("promote-bump-test: OK (6 cases, 2 mutants killed)")
           TEST
 
   build:
@@ -545,9 +579,11 @@ jobs:
           # Artifact Registry's keep-deployed policy, so promoting and protecting the way
           # back are one edit. The line lives OUTSIDE the markers: the stanza below is
           # regenerated by the promotion bot of either repo and would take it along.
-          # Anchored like the pin (name AND full registry path); missing or doubled fails
-          # loudly, before anything is written -- a promotion that silently leaves its
-          # rollback target unprotected is the defect this exists to remove.
+          # Anchored like the pin (name AND full registry path). The rewrite below must find
+          # exactly one such line once the stanza is replaced, or nothing is written: missing,
+          # doubled, on another image or inside the markers all fail loudly -- a promotion
+          # that silently leaves its rollback target unprotected is the defect this exists
+          # to remove.
           prev_var = var + "_previous"
           prev_pat = re.compile(
               r'^(?P<lead>[ \t]*' + re.escape(prev_var) + r'[ \t]*=[ \t]*")'
@@ -555,13 +591,6 @@ jobs:
               r'(?P<tail>"[ \t]*)$',
               re.MULTILINE,
           )
-          n_prev = len(prev_pat.findall(text))
-          if n_prev != 1:
-              sys.exit(
-                  f"promote: expected EXACTLY ONE `{prev_var}` pin on `{image}` in {tfvars}, "
-                  f"found {n_prev}. The rollback target of this promotion would go "
-                  f"unprotected (openfathom-meta ENG-401) -- refusing."
-              )
 
           # A machine-owned stanza, regenerated (never accumulated) immediately above the
           # pin. It used to be followed by a line asking a human to rewrite the prose
@@ -593,7 +622,15 @@ jobs:
           ])
 
           text = text[:m.start()] + stanza + m.group("lead") + new + m.group("tail") + text[m.end():]
-          text = prev_pat.sub(lambda p: p.group("lead") + f"{image}@{old}" + p.group("tail"), text)
+          # Counted AFTER the stanza was replaced: a previous pin written between the markers
+          # would otherwise be deleted with the stanza and the promotion would go on.
+          text, n_rewritten = prev_pat.subn(lambda p: p.group("lead") + f"{image}@{old}" + p.group("tail"), text)
+          if n_rewritten != 1:
+              sys.exit(
+                  f"promote: expected EXACTLY ONE `{prev_var}` pin on `{image}` in {tfvars}, "
+                  f"outside the promote-bot markers; found {n_rewritten}. The rollback target "
+                  f"of this promotion would go unprotected (openfathom-meta ENG-401) -- refusing."
+              )
           tfvars.write_text(text, encoding="utf-8")
 
           with out.open("a") as fh:
@@ -602,7 +639,7 @@ jobs:
           print(f"promote: {var}\n  {old}\n  -> {digest}")
           PY
 
-      # The bot rewrites ONE line and preserves the whitespace it captured, so
+      # The bot rewrites the pin and the previous-pin line, preserving the whitespace it captured, so
       # it cannot know that the line's alignment GROUP changed. Measured
       # 2026-09-08: openfathom-meta ENG-236 pruned ~70 lines of prose from
       # between the two pins, leaving them adjacent -- and `terraform fmt` then
@@ -774,7 +811,7 @@ jobs:
           - [ ] o que a imagem nova traz, e como confirmar depois do apply
 
           Porta e raio (openfathom-meta ENG-251):
-          - **Raio do estrago:** tudo o que le \`hermes_agent_image\` no \`openfathom-infra\`: a VM \`hermes-gateway-vm\` e substituida (o gateway reinicia no apply), o Cloud Run Job \`hermes_research_runner\` troca de imagem, e o \`keep-deployed\` do Artifact Registry passa a proteger o digest novo e, pelo pin anterior (\`hermes_agent_image_previous\`, openfathom-meta ENG-401), segue protegendo \`${OLD_DIGEST}\`; o digest de antes dele sai da protecao neste apply. A contagem esperada e a do \`plan\` deste PR; nao confie num numero fixo.
+          - **Raio do estrago:** tudo o que le \`hermes_agent_image\` no \`openfathom-infra\`: a VM \`hermes-gateway-vm\` e substituida (o gateway reinicia no apply), o Cloud Run Job \`hermes_research_runner\` troca de imagem, e o \`keep-deployed\` do Artifact Registry passa a proteger o digest novo; este PR tambem move o pin anterior (\`hermes_agent_image_previous\`) para \`${OLD_DIGEST}\`, e o \`main.tf\` do \`infra\` o deriva na \`keep-deployed\` (openfathom-meta ENG-401), de modo que o digest de antes dele sai da protecao neste apply. A contagem esperada e a do \`plan\` deste PR; nao confie num numero fixo.
           - **Rollback:** porta de mao dupla: \`${OLD_DIGEST}\` fica no \`keep-deployed\` como pin anterior ate a proxima promocao do \`of-agent\` (openfathom-meta ENG-401). So uma promocao para tras fica protegida: a imagem de antes dela sai neste apply e passa a depender do \`keep-recent\` (as 2 mais novas) e do \`delete-old\` (7 dias). Confira antes com \`gcloud artifacts docker images list us-central1-docker.pkg.dev/openfathom-prod/openfathom-images/of-agent --include-tags\`. O procedimento e a secao 2 do \`docs/incident-response/README.md\` do \`openfathom-runbooks\`, a comecar pela conferencia da chave da Anthropic que ela pede antes do revert: \`git revert -m 1 --no-commit <merge-sha>\`, \`git checkout <merge-sha> -- docs/promotions.md\` e uma entrada de rollback no \`promotions.md\`. Nunca o \`revert\` comum: ele apaga a entrada deste PR, e o arquivo e append-only.
           EOF
             )
