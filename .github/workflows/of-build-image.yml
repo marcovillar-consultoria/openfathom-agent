@@ -262,6 +262,83 @@ jobs:
           docker run --rm --entrypoint bash -v /tmp/of-config-check.sh:/check.sh:ro \
             -v "$PWD/scripts/cloudrun-entrypoint.sh:/ep.sh:ro" of-agent:cloudrun /check.sh
 
+  # openfathom-meta ENG-401 (a). The promote step's bump is an inline heredoc, and the fork
+  # may not add a script (scripts/validate-fork-scope.py), so this job does not test a
+  # copy: it reads THIS file, takes the `run:` of the step with id `bump`, and executes
+  # its Python against fixture tfvars. Editing the real step is what moves the verdict.
+  # Mutant, run when it was written: without the `prev_pat.sub` line, the real case fails.
+  promote-bump-test:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - name: The digest bump rewrites the pin and the previous pin, and refuses otherwise
+        run: |
+          python3 -m pip install --quiet pyyaml
+          python3 - <<'TEST'
+          import os, pathlib, subprocess, sys, tempfile, yaml
+
+          wf = yaml.safe_load(pathlib.Path(os.environ.get("WORKFLOW", ".github/workflows/of-build-image.yml")).read_text())
+          steps = [s for s in wf["jobs"]["promote"]["steps"] if s.get("id") == "bump"]
+          if len(steps) != 1:
+              sys.exit(f"promote-bump-test: expected one step with id `bump`, found {len(steps)}")
+          lines = steps[0]["run"].splitlines()
+          try:
+              start = lines.index("python3 - <<'PY'") + 1
+              end = lines.index("PY", start)
+          except ValueError:
+              sys.exit("promote-bump-test: the bump step has no `python3 - <<'PY'` ... `PY` block")
+          code = "\n".join(lines[start:end]) + "\n"
+
+          IMG = "us-central1-docker.pkg.dev/openfathom-prod/openfathom-images/of-agent"
+          BR = "us-central1-docker.pkg.dev/openfathom-prod/openfathom-images/of-bridges"
+          A, B, C, D = ("sha256:" + h * 64 for h in "abcd")
+          HEAD = ("# >>> promote-bot: generated, do not hand-edit between these markers\n"
+                  "# an older stanza\n# <<< promote-bot\n")
+          PIN = f'hermes_agent_image          = "{IMG}@{A}"\n'
+          BRIDGES = f'bridges_image               = "{BR}@{B}"\n'
+          PREV = f'hermes_agent_image_previous = "{IMG}@{C}"\n'
+
+          def run(tfvars, new_digest):
+              with tempfile.TemporaryDirectory() as d:
+                  f = pathlib.Path(d, "terraform.tfvars"); f.write_text(tfvars)
+                  out = pathlib.Path(d, "out"); out.write_text("")
+                  env = dict(os.environ, TFVARS=str(f), TFVAR_NAME="hermes_agent_image",
+                             IMAGE_PATH=IMG, NEW_DIGEST=new_digest, IMAGE_TAG="of-test",
+                             SRC_REPO="o/r", SRC_SHA="0" * 40, RUN_URL="https://x",
+                             GITHUB_OUTPUT=str(out))
+                  r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+                  return r.returncode, f.read_text(), r.stdout + r.stderr
+
+          fails = []
+          def case(name, ok):
+              print(("ok   " if ok else "FAIL ") + name)
+              if not ok:
+                  fails.append(name)
+
+          honest = HEAD + PIN + BRIDGES + PREV
+          rc, txt, msg = run(honest, D)
+          case("the real case moves the pin to the new digest", rc == 0 and f'"{IMG}@{D}"' in txt)
+          case("the real case moves the previous pin to the old digest",
+               rc == 0 and f'hermes_agent_image_previous = "{IMG}@{A}"' in txt and C not in txt)
+          case("the real case leaves the bridges pin alone", BRIDGES in txt)
+
+          for name, tf in [("a missing previous pin is refused", HEAD + PIN + BRIDGES),
+                           ("two previous pins are refused", honest + PREV),
+                           ("a previous pin on another image is refused", HEAD + PIN + BRIDGES + PREV.replace(IMG, BR))]:
+              rc, txt, msg = run(tf, D)
+              case(name, rc != 0 and txt == tf and "hermes_agent_image_previous" in msg)
+
+          rc, txt, msg = run(honest, A)
+          case("a digest already pinned changes nothing", rc == 0 and txt == honest)
+
+          if fails:
+              sys.exit(f"promote-bump-test: {len(fails)} case(s) failed")
+          print("promote-bump-test: OK (7 checks over 5 cases)")
+          TEST
+
   build:
     if: github.event_name == 'push'
     needs: test-entrypoint
@@ -463,6 +540,29 @@ jobs:
 
           new = f"{image}@{digest}"
 
+          # openfathom-meta ENG-401 (a): the digest this promotion replaces becomes the
+          # protected rollback target. openfathom-infra keeps `<var>_previous` in the
+          # Artifact Registry's keep-deployed policy, so promoting and protecting the way
+          # back are one edit. The line lives OUTSIDE the markers: the stanza below is
+          # regenerated by the promotion bot of either repo and would take it along.
+          # Anchored like the pin (name AND full registry path); missing or doubled fails
+          # loudly, before anything is written -- a promotion that silently leaves its
+          # rollback target unprotected is the defect this exists to remove.
+          prev_var = var + "_previous"
+          prev_pat = re.compile(
+              r'^(?P<lead>[ \t]*' + re.escape(prev_var) + r'[ \t]*=[ \t]*")'
+              r'(?P<ref>' + re.escape(image) + r'@sha256:[0-9a-f]{64})'
+              r'(?P<tail>"[ \t]*)$',
+              re.MULTILINE,
+          )
+          n_prev = len(prev_pat.findall(text))
+          if n_prev != 1:
+              sys.exit(
+                  f"promote: expected EXACTLY ONE `{prev_var}` pin on `{image}` in {tfvars}, "
+                  f"found {n_prev}. The rollback target of this promotion would go "
+                  f"unprotected (openfathom-meta ENG-401) -- refusing."
+              )
+
           # A machine-owned stanza, regenerated (never accumulated) immediately above the
           # pin. It used to be followed by a line asking a human to rewrite the prose
           # dossier that sat above it -- and across five consecutive promotions not one
@@ -493,6 +593,7 @@ jobs:
           ])
 
           text = text[:m.start()] + stanza + m.group("lead") + new + m.group("tail") + text[m.end():]
+          text = prev_pat.sub(lambda p: p.group("lead") + f"{image}@{old}" + p.group("tail"), text)
           tfvars.write_text(text, encoding="utf-8")
 
           with out.open("a") as fh:
@@ -673,8 +774,8 @@ jobs:
           - [ ] o que a imagem nova traz, e como confirmar depois do apply
 
           Porta e raio (openfathom-meta ENG-251):
-          - **Raio do estrago:** tudo o que le \`hermes_agent_image\` no \`openfathom-infra\`: a VM \`hermes-gateway-vm\` e substituida (o gateway reinicia no apply), o Cloud Run Job \`hermes_research_runner\` troca de imagem, e o \`keep-deployed\` do Artifact Registry passa a proteger o digest novo. A contagem esperada e a do \`plan\` deste PR; nao confie num numero fixo.
-          - **Rollback:** porta de mao dupla SO enquanto \`${OLD_DIGEST}\` existir no Artifact Registry. Ate este apply, o \`keep-deployed\` o protege; depois, so enquanto ele estiver entre as 2 imagens mais novas do \`of-agent\` (\`keep-recent\`) ou tiver menos de 7 dias (\`delete-old\`): o proximo build do \`of-agent\` o tira das 2 mais novas, e dai ele e apagado assim que tiver 7 dias. Confira antes com \`gcloud artifacts docker images list us-central1-docker.pkg.dev/openfathom-prod/openfathom-images/of-agent --include-tags\`. O procedimento e a secao 2 do \`docs/incident-response/README.md\` do \`openfathom-runbooks\`, a comecar pela conferencia da chave da Anthropic que ela pede antes do revert: \`git revert -m 1 --no-commit <merge-sha>\`, \`git checkout <merge-sha> -- docs/promotions.md\` e uma entrada de rollback no \`promotions.md\`. Nunca o \`revert\` comum: ele apaga a entrada deste PR, e o arquivo e append-only.
+          - **Raio do estrago:** tudo o que le \`hermes_agent_image\` no \`openfathom-infra\`: a VM \`hermes-gateway-vm\` e substituida (o gateway reinicia no apply), o Cloud Run Job \`hermes_research_runner\` troca de imagem, e o \`keep-deployed\` do Artifact Registry passa a proteger o digest novo e, pelo pin anterior (\`hermes_agent_image_previous\`, openfathom-meta ENG-401), segue protegendo \`${OLD_DIGEST}\`; o digest de antes dele sai da protecao neste apply. A contagem esperada e a do \`plan\` deste PR; nao confie num numero fixo.
+          - **Rollback:** porta de mao dupla: \`${OLD_DIGEST}\` fica no \`keep-deployed\` como pin anterior ate a proxima promocao do \`of-agent\` (openfathom-meta ENG-401). So uma promocao para tras fica protegida: a imagem de antes dela sai neste apply e passa a depender do \`keep-recent\` (as 2 mais novas) e do \`delete-old\` (7 dias). Confira antes com \`gcloud artifacts docker images list us-central1-docker.pkg.dev/openfathom-prod/openfathom-images/of-agent --include-tags\`. O procedimento e a secao 2 do \`docs/incident-response/README.md\` do \`openfathom-runbooks\`, a comecar pela conferencia da chave da Anthropic que ela pede antes do revert: \`git revert -m 1 --no-commit <merge-sha>\`, \`git checkout <merge-sha> -- docs/promotions.md\` e uma entrada de rollback no \`promotions.md\`. Nunca o \`revert\` comum: ele apaga a entrada deste PR, e o arquivo e append-only.
           EOF
             )
             if [ "${#superseded[@]}" -gt 0 ]; then
