@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 from urllib.parse import urljoin
 
+from hermes_cli.version_info import hermes_user_agent
 from utils import is_truthy_value
 from speech.transcription.audio import _transcode_audio_for_stt
 from speech.transcription.settings import (
@@ -34,7 +35,7 @@ _ASR_TEXT_RE = re.compile(
 
 
 def _has_xai_stt_credentials() -> bool:
-    from tools.xai_http import resolve_xai_http_credentials
+    from hermes_cli.auth_xai import resolve_xai_http_credentials  # health: allow PLC0415 -- call-time import keeps the auth stack off this module's import path
     return bool(resolve_xai_http_credentials().get("api_key"))
 
 
@@ -86,7 +87,7 @@ def _cloud_failure(exc: BaseException, file_path: str, label: str, detail: Optio
         return _error_result(f"Permission denied: {file_path}")
     if isinstance(exc, STTResponseError):
         return _error_result(str(exc))
-    logger.error("%s failed: %s", label, exc, exc_info=True)
+    logger.error("%s failed: %s", label, exc, exc_info=exc)
     return _error_result(f"{label} failed: {exc if detail is None else detail}")
 
 
@@ -255,14 +256,18 @@ def _transcribe_xai(
     """Transcribe via xAI ``POST /v1/stt`` (multipart). Supports ITN, diarization, word timestamps."""
     from hermes_cli.config import get_env_value
     from speech.transcription.transcriber import _load_stt_config, _resolve_stt_language
-    from tools.xai_http import resolve_xai_http_credentials
+    from hermes_cli.auth_xai import resolve_xai_http_credentials  # health: allow PLC0415 -- call-time import keeps the auth stack off this module's import path
+    from hermes_cli.auth import DEFAULT_XAI_OAUTH_BASE_URL, _xai_validate_inference_base_url  # health: allow PLC0415 -- call-time import keeps the auth stack off this module's import path
     if prompt:
         _log_prompt_unsupported("STT provider 'xai'")
     # STT is API-billed: prefer the explicit XAI_API_KEY over the xAI OAuth/Grok-subscription
     # credential, which may be valid for Grok yet hit spending-limit errors on /v1/stt.
+    # The shared HERMES_XAI_BASE_URL/XAI_BASE_URL pair stays origin-pinned for the key;
+    # stt.xai.base_url / XAI_STT_BASE_URL remain the deliberate per-endpoint overrides below.
     direct_api_key = str(get_env_value("XAI_API_KEY") or "").strip()
+    shared_override = str(get_env_value("HERMES_XAI_BASE_URL") or get_env_value("XAI_BASE_URL") or "")
     creds = {"provider": "xai", "api_key": direct_api_key,
-             "base_url": str(get_env_value("XAI_BASE_URL") or "https://api.x.ai/v1").strip().rstrip("/")
+             "base_url": _xai_validate_inference_base_url(shared_override, fallback=DEFAULT_XAI_OAUTH_BASE_URL)
              } if direct_api_key else resolve_xai_http_credentials()
     api_key = str(creds.get("api_key") or "").strip()
     if not api_key:
@@ -273,15 +278,15 @@ def _transcribe_xai(
     def _resolve_base_url(resolved_creds: dict[str, str]) -> str:
         # OAuth bearers are pinned to the resolver-validated origin; overrides apply to API keys only.
         url = resolved_creds.get("base_url")
-        if resolved_creds.get("provider") != "xai-oauth":
-            url = xai_config.get("base_url") or get_env_value("XAI_STT_BASE_URL") or url
+        if resolved_creds.get("provider") == "xai-oauth":
+            return str(url or DEFAULT_XAI_OAUTH_BASE_URL).strip().rstrip("/")
+        url = xai_config.get("base_url") or get_env_value("XAI_STT_BASE_URL") or url
         return str(url or XAI_STT_BASE_URL).strip().rstrip("/")
 
     # Language: hook override > stt.xai.language > stt.language > env.
     language = language or _resolve_stt_language("xai", stt_config) or ""
 
     def _post() -> Any:
-        from tools.xai_http import hermes_xai_user_agent
         # Always name the model: xAI moved the server default from 1.0 to 2.0 mid-September and
         # will retire 1.0, so an omitted field silently changes what Hermes runs.
         resolved_model = normalize_xai_stt_model(model_name)
@@ -295,7 +300,7 @@ def _transcribe_xai(
         data.update({flag: "true" for flag, default in flags if is_truthy_value(xai_config.get(flag, default))})
 
         def _post_transcription(bearer: str, endpoint_base_url: str):
-            headers = {"Authorization": f"Bearer {bearer}", "User-Agent": hermes_xai_user_agent()}
+            headers = {"Authorization": f"Bearer {bearer}", "User-Agent": hermes_user_agent("Hermes-Agent")}
             return _post_audio_multipart(f"{endpoint_base_url}/stt", headers, file_path, data)
 
         response = _post_transcription(api_key, _resolve_base_url(creds))
@@ -372,12 +377,12 @@ def _transcribe_deepinfra(
     from hermes_cli.models import deepinfra_base_url, deepinfra_model_ids
     # ``stt.deepinfra: null`` in YAML yields None, not {} — coalesce.
     base_url = deepinfra_base_url(_get_stt_section(_load_stt_config(), "deepinfra"))
-    model_name = model_name or next(iter(deepinfra_model_ids("stt")), None)
-    if not model_name:
+    resolved_model = model_name or next(iter(deepinfra_model_ids("stt")), None)
+    if not resolved_model:
         return _error_result(
             "No DeepInfra STT model available. Pin one in config.yaml under stt.deepinfra.model, "
             "or check connectivity to api.deepinfra.com so the live catalog can be fetched.")
-    return _transcribe_openai(file_path, model_name, api_key=api_key, base_url=base_url,
+    return _transcribe_openai(file_path, resolved_model, api_key=api_key, base_url=base_url,
                               provider_label="deepinfra", language=language, prompt=prompt)
 
 
