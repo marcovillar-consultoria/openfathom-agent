@@ -386,22 +386,18 @@ jobs:
       tag: ${{ steps.tag.outputs.tag }}
       digest: ${{ steps.push.outputs.digest }}
     steps:
+      # openfathom-meta ENG-411: no GITHUB_TOKEN left in .git/config of the build context.
+      # This job only runs `git rev-parse`, and only upstream's `.git` line in .dockerignore
+      # would otherwise keep the token out of the image (build-check does the same).
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
 
       - name: Compute image tag
         id: tag
         run: |
           sha_short=$(git rev-parse --short=8 HEAD)
           echo "tag=of-${sha_short}" >> "$GITHUB_OUTPUT"
-
-      - name: Authenticate to GCP (WIF, no long-lived key)
-        uses: google-github-actions/auth@140bb5113ffb6b65a7e9b937a81fa96cf5064462 # v2.1.11
-        with:
-          workload_identity_provider: projects/628518239919/locations/global/workloadIdentityPools/github/providers/github-actions
-          service_account: github-actions-agent-build@openfathom-prod.iam.gserviceaccount.com
-
-      - name: Configure Docker for Artifact Registry
-        run: gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
 
       - name: Build base image (real upstream Dockerfile, unmodified)
         run: docker build -t of-agent:base .
@@ -413,6 +409,24 @@ jobs:
       # `promote` never opens a PR for it.
       - name: Capability smoke test (every SDK the Sonda reaches is baked in)
         run: docker run --rm --network none --entrypoint /opt/hermes/.venv/bin/python of-agent:cloudrun -c "$OF_CAPABILITY_SMOKE"
+
+      # openfathom-meta ENG-411. Authentication comes AFTER both builds, never before: the
+      # auth action writes its credential config (gha-creds-*.json) to the workspace root,
+      # which is the build context, and the upstream .dockerignore does not exclude it --
+      # the images this job pushed since 2026-07-17 carry it in /opt/hermes (24 of 32 local
+      # images checked), and the upstream code `docker build .` runs (Dockerfile COPY . .
+      # then RUN docker.build_agent) could read it while the job's OIDC request token was
+      # still valid. Neither build needs it: both Dockerfiles pull only public base images
+      # (Dockerfile.cloudrun's base is the local of-agent:base). Only the push and the
+      # digest lookup below use it, and the upstream build code no longer sees it (ADR-059).
+      - name: Authenticate to GCP (WIF, no long-lived key)
+        uses: google-github-actions/auth@140bb5113ffb6b65a7e9b937a81fa96cf5064462 # v2.1.11
+        with:
+          workload_identity_provider: projects/628518239919/locations/global/workloadIdentityPools/github/providers/github-actions
+          service_account: github-actions-agent-build@openfathom-prod.iam.gserviceaccount.com
+
+      - name: Configure Docker for Artifact Registry
+        run: gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
 
       - name: Tag and push
         id: push
