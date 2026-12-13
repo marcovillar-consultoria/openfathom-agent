@@ -92,8 +92,8 @@ RUN chmod +x /opt/hermes/scripts/cloudrun-entrypoint.sh
 # (pure-Python parsers only) never evaluated, measured in use on 2026-10-25. The
 # Sonda reads PDF/DOCX/XLSX through the document-reader plugin, in a bounded child
 # process. Without anydoc, read_file treats a .pdf as a plain file ("Binary file
-# (PDF document ...)", or the raw source of an all-ASCII PDF): read_extract only
-# counts .pdf as extractable while anydoc imports, and .pdf is not in
+# (PDF document ...)", or the raw source of an all-ASCII PDF): the core's extract
+# module (path below) only counts .pdf as extractable while anydoc imports, and .pdf is not in
 # BINARY_EXTENSIONS. Formats lost to read_file: every anydoc format but PDF, 17
 # extensions (ANYDOC_EXTENSIONS of tools/read_extract.py, which upstream moved to
 # tools/builtin/files/extract.py on 2026-12-11: .doc .docm .ppt .pps .pot
