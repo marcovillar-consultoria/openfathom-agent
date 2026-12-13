@@ -92,13 +92,14 @@ RUN chmod +x /opt/hermes/scripts/cloudrun-entrypoint.sh
 # (pure-Python parsers only) never evaluated, measured in use on 2026-10-25. The
 # Sonda reads PDF/DOCX/XLSX through the document-reader plugin, in a bounded child
 # process. Without anydoc, read_file treats a .pdf as a plain file ("Binary file
-# (PDF document ...)", or the raw source of an all-ASCII PDF): read_extract only
-# counts .pdf as extractable while anydoc imports, and .pdf is not in
+# (PDF document ...)", or the raw source of an all-ASCII PDF): the core's extract
+# module (path below) only counts .pdf as extractable while anydoc imports, and .pdf is not in
 # BINARY_EXTENSIONS. Formats lost to read_file: every anydoc format but PDF, 17
-# extensions (tools/read_extract.py ANYDOC_EXTENSIONS: .doc .docm .ppt .pps .pot
+# extensions (ANYDOC_EXTENSIONS of tools/read_extract.py, which upstream moved to
+# tools/builtin/files/extract.py on 2026-12-11: .doc .docm .ppt .pps .pot
 # .pptx .pptm .ppsx .ppsm .xls .xlsm .xlsb .odt .ods .odp .rtf .epub); the plugin
 # reads only PDF/DOCX/XLSX and archives. NOT fixed here: read_file's own stdlib DOCX/XLSX extraction
-# (read_extract.py, core), which no allowed file can reach -- that went upstream.
+# (the same module, core), which no allowed file can reach -- that went upstream.
 # `uv pip uninstall` of an absent package exits 0, so the import check after it is
 # what fails the build if a sync renames or drops the package.
 RUN set -eu; \

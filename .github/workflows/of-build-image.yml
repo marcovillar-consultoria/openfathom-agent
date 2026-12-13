@@ -90,14 +90,46 @@ env:
         absent.append("lazy installs allowed: read_file would reinstall anydoc at runtime")
     else:
         print("absence smoke: lazy installs refused -- ok")
-    from tools.read_extract import is_extractable_document
-    if is_extractable_document("/x.pdf"):
-        absent.append("read_file treats .pdf as an extractable document")
-    else:
-        print("absence smoke: read_file does not extract .pdf -- ok")
+    # Upstream moved tools/read_extract.py to tools/builtin/files/extract.py (#167492,
+    # 2026-12-11) with no compat alias. Try the new path, then the old one. Fall back only
+    # when the module itself (or a parent package) does not exist: a module that exists
+    # and fails to import is a broken check, not a reason to test the other path. If no
+    # path imports, say so as its own verdict instead of a bare traceback that would also
+    # hide the ::error lines above. The ok line names the module that answered.
+    # TODO(openfathom-meta ENG-332): drop the tools.read_extract path once cloudrun has
+    # merged the 2026-12-14 sync.
+    is_extractable_document = None
+    used_module = None
+    broken = []
+    import_errors = []
+    for module_name in ("tools.builtin.files.extract", "tools.read_extract"):
+        parts = module_name.split(".")
+        own_names = {".".join(parts[:i]) for i in range(1, len(parts) + 1)}
+        try:
+            is_extractable_document = importlib.import_module(module_name).is_extractable_document
+            used_module = module_name
+            break
+        except ModuleNotFoundError as exc:
+            if exc.name in own_names:
+                import_errors.append(f"{module_name}: not found")
+                continue
+            broken.append(f"{module_name} exists but fails to import: {type(exc).__name__}: {exc}")
+            break
+        except Exception as exc:
+            broken.append(f"{module_name} exists but fails to import: {type(exc).__name__}: {exc}")
+            break
+    if is_extractable_document is None and not broken:
+        broken.append("cannot import is_extractable_document -- " + "; ".join(import_errors))
+    if is_extractable_document is not None:
+        if is_extractable_document("/x.pdf"):
+            absent.append(f"read_file treats .pdf as an extractable document ({used_module})")
+        else:
+            print(f"absence smoke: read_file does not extract .pdf ({used_module}) -- ok")
     for line in absent:
         print(f"::error title=Removed capability is back (ENG-332)::{line}")
-    raise SystemExit(1 if missing or absent else 0)
+    for line in broken:
+        print(f"::error title=Absence smoke cannot run (ENG-332)::{line}")
+    raise SystemExit(1 if missing or absent or broken else 0)
 
 jobs:
   validate-scope:
