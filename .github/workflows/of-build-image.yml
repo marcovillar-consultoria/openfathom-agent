@@ -90,14 +90,30 @@ env:
         absent.append("lazy installs allowed: read_file would reinstall anydoc at runtime")
     else:
         print("absence smoke: lazy installs refused -- ok")
-    from tools.read_extract import is_extractable_document
-    if is_extractable_document("/x.pdf"):
+    # Upstream moved tools/read_extract.py to tools/builtin/files/extract.py (#167492,
+    # 2026-12-11) with no compat alias. Try the new path, then the old one; if neither
+    # imports, say so as its own verdict instead of a bare traceback that would also hide
+    # the ::error lines above.
+    is_extractable_document = None
+    import_errors = []
+    for module_name in ("tools.builtin.files.extract", "tools.read_extract"):
+        try:
+            is_extractable_document = importlib.import_module(module_name).is_extractable_document
+            break
+        except Exception as exc:
+            import_errors.append(f"{module_name}: {type(exc).__name__}: {exc}")
+    broken = []
+    if is_extractable_document is None:
+        broken.append("cannot import is_extractable_document -- " + "; ".join(import_errors))
+    elif is_extractable_document("/x.pdf"):
         absent.append("read_file treats .pdf as an extractable document")
     else:
         print("absence smoke: read_file does not extract .pdf -- ok")
     for line in absent:
         print(f"::error title=Removed capability is back (ENG-332)::{line}")
-    raise SystemExit(1 if missing or absent else 0)
+    for line in broken:
+        print(f"::error title=Absence smoke cannot run (ENG-332)::{line}")
+    raise SystemExit(1 if missing or absent or broken else 0)
 
 jobs:
   validate-scope:
