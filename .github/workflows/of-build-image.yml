@@ -112,6 +112,58 @@ env:
         print(f"::error title=Absence smoke cannot run (ENG-332)::{line}")
     raise SystemExit(1 if missing or absent or broken else 0)
 
+  # openfathom-meta of-13 §130.8. Upstream 009e20cfc1d (2026-12-08) moved the Google
+  # provider out of core into the `google` catalog plugin, and lazy installs are off
+  # (ENG-332), so Dockerfile.cloudrun bakes the plugin and the entrypoint's
+  # of_baked_plugins copies it into $HERMES_HOME/plugins at boot. This runs THAT function,
+  # taken from the entrypoint the image ships, inside the image just built, then resolves
+  # the fallback provider through resolve_provider_client, the call try_activate_fallback
+  # makes (the ENG-83 comment in the entrypoint). The negative half resolves it in a home
+  # with no copy and requires exit 3, "no client": an import error exits 1 and fails the
+  # step instead of passing as a negative. Scope: the fallback provider only. The primary
+  # (openrouter) and the auxiliaries (anthropic) are core providers set by openfathom-infra
+  # (environments/prod/main.tf, HERMES_INFERENCE_PROVIDER and HERMES_AUX_PROVIDER), which
+  # this CI does not read; they are not resolved here.
+  OF_FALLBACK_SMOKE: |
+    set -euo pipefail
+    cd /opt/hermes
+    export HERMES_DISABLE_LAZY_INSTALLS=1
+    ep=/opt/hermes/scripts/cloudrun-entrypoint.sh
+    ext() { awk -v f="$1" '$0 ~ "^"f"\\(\\) \\{" {p=1} p {print} p && /^\}$/ {exit}' "$ep"; }
+    for f in of_make_read_only of_baked_plugins; do
+      ext "$f" > "/tmp/$f.sh"; source "/tmp/$f.sh"
+      declare -F "$f" > /dev/null || { echo "::error title=Fallback smoke cannot run::$f is not defined in $ep"; exit 1; }
+    done
+    resolve() {
+      HERMES_HOME="$1" GEMINI_API_KEY=fake-key-for-ci /opt/hermes/.venv/bin/python - <<'PY'
+    import sys
+    from agent.auxiliary_client import resolve_provider_client
+    # The model of the entrypoint's `Set fallback_providers` line.
+    client, model = resolve_provider_client("gemini", model="gemini-3.6-flash")
+    print(f"resolve gemini: client={type(client).__name__ if client is not None else None} model={model!r}")
+    sys.exit(0 if client is not None else 3)
+    PY
+    }
+    neg=$(mktemp -d); rc=0; resolve "$neg" || rc=$?
+    if [ "$rc" != 3 ]; then
+      echo "::error title=Fallback smoke negative half::gemini with no google plugin exited $rc, expected 3 (no client) -- the positive half would prove nothing"
+      exit 1
+    fi
+    echo "fallback smoke: gemini does not resolve without the google plugin -- ok (negative half)"
+    pos=$(mktemp -d)
+    line=$(HERMES_HOME="$pos" of_baked_plugins 2>&1)
+    echo "$line"
+    case "$line" in
+      "[of-plugins] baked google "*) ;;
+      *) echo "::error title=Baked plugin not copied::of_baked_plugins printed: $line"; exit 1 ;;
+    esac
+    rc=0; resolve "$pos" || rc=$?
+    if [ "$rc" != 0 ]; then
+      echo "::error title=Fallback provider does not resolve::gemini with the baked google plugin exited $rc"
+      exit 1
+    fi
+    echo "capability smoke: fallback provider gemini resolves (plugin google $(cat /opt/openfathom/baked-plugins/google.sha)) -- ok"
+
 jobs:
   validate-scope:
     if: github.event_name == 'pull_request'
@@ -203,6 +255,9 @@ jobs:
 
       - name: Capability smoke test (every SDK the Sonda reaches is baked in)
         run: docker run --rm --network none --entrypoint /opt/hermes/.venv/bin/python of-agent:cloudrun -c "$OF_CAPABILITY_SMOKE"
+
+      - name: Fallback provider resolves in the image (gemini, from the baked google plugin)
+        run: docker run --rm --network none --entrypoint bash of-agent:cloudrun -c "$OF_FALLBACK_SMOKE"
 
       # openfathom-meta ENG-171 (2026-10-17): the entrypoint's config writers are python
       # heredocs that test-cloudrun-entrypoint.sh can only grep -- and `hermes config set
@@ -433,6 +488,9 @@ jobs:
       # `promote` never opens a PR for it.
       - name: Capability smoke test (every SDK the Sonda reaches is baked in)
         run: docker run --rm --network none --entrypoint /opt/hermes/.venv/bin/python of-agent:cloudrun -c "$OF_CAPABILITY_SMOKE"
+
+      - name: Fallback provider resolves in the image (gemini, from the baked google plugin)
+        run: docker run --rm --network none --entrypoint bash of-agent:cloudrun -c "$OF_FALLBACK_SMOKE"
 
       # openfathom-meta ENG-411. Authentication comes AFTER both builds, never before: the
       # auth action writes its credential config (gha-creds-*.json) to the workspace root,
