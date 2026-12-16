@@ -3003,6 +3003,98 @@ else
 fi
 unset OF_MEMORIES_GENERATION_FILE HERMES_HOME HERMES_MEMORIES_OBJECT
 
+# ---------------------------------------------------------------------------
+# openfathom-meta of-13 §130.8-130.11: the `google` model-provider plugin left core
+# (upstream 009e20cfc1d) and on-demand installs are off here (ENG-332), so the image bakes
+# it and of_baked_plugins copies it into $HERMES_HOME/plugins/ at boot. Each property
+# below is run on the function extracted from the shipped entrypoint, and each has a
+# mutant that must turn it red.
+# ---------------------------------------------------------------------------
+echo "== case: of_baked_plugins (the google plugin, after the bridges plugins) =="
+BAKE_FN="$WORK/bake.sh"
+awk '/^of_baked_plugins\(\) \{/{p=1} p{print} p&&/^\}$/{exit}' "$ENTRYPOINT" > "$BAKE_FN"
+grep -q "of_baked_plugins() {" "$BAKE_FN" || { echo "FATAL: of_baked_plugins extraction failed" >&2; exit 1; }
+# shellcheck disable=SC1090
+source "$BAKE_FN"   # of_make_read_only and of_plugins_fetch are already sourced above
+
+mk_baked_root() { # <root> -- what Dockerfile.cloudrun leaves: google/plugin.yaml + google.sha
+  mkdir -p "$1/google"; printf 'name: google\nkind: model-provider\n' > "$1/google/plugin.yaml"
+  printf 'b39209a8450d8c67adcc25a6f988574574681da1\n' > "$1/google.sha"
+}
+bake_run() { # <home> <root> -> stdout+stderr of one call; rc on the last line
+  ( export HERMES_HOME="$1" OF_BAKED_PLUGINS_DIR="$2"; of_baked_plugins; echo "rc=$?" ) 2>&1
+}
+writable_under() { find "$1" -perm /222 -print -quit 2>/dev/null; }
+
+BROOT="$WORK/baked"; mk_baked_root "$BROOT"
+BH="$WORK/bake-home1"; mkdir -p "$BH"
+out="$(bake_run "$BH" "$BROOT")"
+check "baked: plugin.yaml copied"            "yes" "$([[ -f "$BH/plugins/google/plugin.yaml" ]] && echo yes || echo no)"
+check "baked: line names the sha, read-only" "1"   "$(grep -c '^\[of-plugins\] baked google b39209a8450d8c67adcc25a6f988574574681da1 (read-only)$' <<<"$out")"
+check "baked: plugins dir left read-only"    ""    "$(writable_under "$BH/plugins")"
+check "baked: rc 0"                          "1"   "$(grep -cx 'rc=0' <<<"$out")"
+
+BH="$WORK/bake-home2"; mkdir -p "$BH"
+out="$(bake_run "$BH" "$WORK/no-such-root")"
+check "missing source: ERROR line"           "1"   "$(grep -c '^\[of-plugins\] ERROR baked plugin google missing from the image' <<<"$out")"
+check "missing source: boot goes on (rc 0)"  "1"   "$(grep -cx 'rc=0' <<<"$out")"
+
+BR2="$WORK/baked-noyaml"; mkdir -p "$BR2/google"
+out="$(bake_run "$WORK/bake-home3" "$BR2")"
+check "source without plugin.yaml: ERROR"    "1"   "$(grep -c '^\[of-plugins\] ERROR baked plugin google missing' <<<"$out")"
+
+BR3="$WORK/baked-file"; mkdir -p "$BR3"; printf 'x\n' > "$BR3/google"
+out="$(bake_run "$WORK/bake-home4" "$BR3")"
+check "source that is a file: ERROR"         "1"   "$(grep -c '^\[of-plugins\] ERROR baked plugin google missing' <<<"$out")"
+
+BH="$WORK/bake-home5"; mkdir -p "$BH"   # no plugins/ yet: created
+out="$(bake_run "$BH" "$BROOT")"
+check "HERMES_HOME without plugins/: created" "yes" "$([[ -d "$BH/plugins/google" ]] && echo yes || echo no)"
+
+if [[ "$(id -u)" -ne 0 ]]; then   # root ignores the mode, so this case needs a non-root runner
+  BH="$WORK/bake-home6"; mkdir -p "$BH/plugins"; chmod 0555 "$BH" "$BH/plugins"
+  cp() { return 1; }   # the copy fails as on a full tmpfs; chmod u+w on dest is not enough
+  out="$(bake_run "$BH" "$BROOT")"; unset -f cp
+  check "copy fails: ERROR line"              "1"  "$(grep -c '^\[of-plugins\] ERROR baked plugin google could not be copied' <<<"$out")"
+  check "copy fails: boot goes on (rc 0)"     "1"  "$(grep -cx 'rc=0' <<<"$out")"
+  chmod -R u+w "$BH"
+fi
+
+# The order, run for real: the bridges fetch REPLACES $HERMES_HOME/plugins (rm -rf), so a
+# copy made before it is gone; the one made after it survives, read-only.
+BH="$WORK/bake-home7"; mkdir -p "$BH"
+reset_stub; LIVE="$PLUG_OK"; HERMES_PLUGINS_SHA256="$(sha_of "$PLUG_OK")"
+( export HERMES_HOME="$BH" OF_BAKED_PLUGINS_DIR="$BROOT"; of_baked_plugins >/dev/null 2>&1; of_plugins_fetch "$BH/plugins" >/dev/null 2>&1 )
+check "order: baked BEFORE the fetch is lost" "no" "$([[ -d "$BH/plugins/google" ]] && echo yes || echo no)"
+BH="$WORK/bake-home8"; mkdir -p "$BH"
+reset_stub; LIVE="$PLUG_OK"
+( export HERMES_HOME="$BH" OF_BAKED_PLUGINS_DIR="$BROOT"; of_plugins_fetch "$BH/plugins" >/dev/null 2>&1; of_baked_plugins >/dev/null 2>&1 )
+check "order: baked AFTER the fetch stays"    "yes" "$([[ -f "$BH/plugins/google/plugin.yaml" && -f "$BH/plugins/delegation-tasks/plugin.yaml" ]] && echo yes || echo no)"
+check "order: both left read-only"            ""    "$(writable_under "$BH/plugins")"
+# ... and the shipped entrypoint calls it after the fetch, outside the HERMES_PLUGINS_OBJECT block.
+bake_order() { awk '/if of_plugins_fetch "\$of_plugins_dir"; then/{f=NR} /^    of_baked_plugins$/{b=NR} END{print (f && b && b>f) ? "after" : "not-after"}' "$1"; }
+check "entrypoint: called after the fetch"    "after" "$(bake_order "$ENTRYPOINT")"
+
+echo "== mutants: of_baked_plugins =="
+bake_mutant() { # <label> <sed-expr> <check-cmd producing "red" when the mutant is caught>
+  local m="$WORK/bake-mut.sh"
+  sed "$2" "$BAKE_FN" > "$m"
+  if cmp -s "$m" "$BAKE_FN"; then bad "$1: mutant did not apply"; return; fi
+  ( source "$m"; eval "$3" ) | grep -qx red && ok "$1" || bad "$1: survived"
+}
+caught_copy='BH=$(mktemp -d -p "$WORK"); bake_run "$BH" "$BROOT" >/dev/null; [[ -f "$BH/plugins/google/plugin.yaml" ]] && echo green || echo red'
+caught_lock='BH=$(mktemp -d -p "$WORK"); bake_run "$BH" "$BROOT" >/dev/null; [[ -z "$(writable_under "$BH/plugins")" ]] && echo green || echo red'
+caught_error='o=$(bake_run "$(mktemp -d -p "$WORK")" "$WORK/no-such-root"); grep -q "^\[of-plugins\] ERROR baked plugin google missing" <<<"$o" && echo green || echo red'
+bake_mutant "mutant: the copy removed"          's/if ! cp -a "\$src" "\${dest}\/\${name}" 2>\/dev\/null; then/if false; then/'  "$caught_copy"
+bake_mutant "mutant: the re-lock removed"       's/\$(of_make_read_only "\$dest" of-plugins)"$/"/'                              "$caught_lock"
+bake_mutant "mutant: the missing-source ERROR silenced" 's/echo "\[of-plugins\] ERROR baked plugin \${name} missing from the image/echo "[of-plugins] baked plugin ${name} missing from the image/' "$caught_error"
+moved="$WORK/entry-moved.sh"
+awk '/^    of_baked_plugins$/{next} /if of_plugins_fetch "\$of_plugins_dir"; then/{print "    of_baked_plugins"} {print}' "$ENTRYPOINT" > "$moved"
+if cmp -s "$moved" "$ENTRYPOINT"; then bad "mutant: call moved before the fetch -- did not apply"
+elif [[ "$(bake_order "$moved")" == "not-after" ]]; then ok "mutant: call moved before the fetch"
+else bad "mutant: call moved before the fetch -- survived"; fi
+unset HERMES_HOME OF_BAKED_PLUGINS_DIR
+
 echo
 echo "passed: $pass   failed: $fail"
 [[ "$fail" -eq 0 ]]
