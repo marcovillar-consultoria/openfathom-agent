@@ -115,7 +115,7 @@ env:
   # openfathom-meta of-13 §130.8. Upstream 009e20cfc1d (2026-12-08) moved the Google
   # provider out of core into the `google` catalog plugin, and lazy installs are off
   # (ENG-332), so Dockerfile.cloudrun bakes the plugin and the entrypoint's
-  # of_baked_plugins copies it into $HERMES_HOME/plugins at boot. This runs THAT function,
+  # of_baked_plugins links it into $HERMES_HOME/plugins at boot. This runs THAT function,
   # taken from the entrypoint the image ships, inside the image just built, then resolves
   # the fallback provider through resolve_provider_client, the call try_activate_fallback
   # makes (the ENG-83 comment in the entrypoint). The negative half resolves it in a home
@@ -123,7 +123,8 @@ env:
   # step instead of passing as a negative. Scope: the fallback provider only. The primary
   # (openrouter) and the auxiliaries (anthropic) are core providers set by openfathom-infra
   # (environments/prod/main.tf, HERMES_INFERENCE_PROVIDER and HERMES_AUX_PROVIDER), which
-  # this CI does not read; they are not resolved here.
+  # this CI does not read; they are not resolved here. It runs as `hermes`, the user the
+  # entrypoint runs as in production (s6-setuidgid).
   OF_FALLBACK_SMOKE: |
     set -euo pipefail
     cd /opt/hermes
@@ -162,6 +163,26 @@ env:
       echo "::error title=Fallback provider does not resolve::gemini with the baked google plugin exited $rc"
       exit 1
     fi
+    # The link's target is root-owned: the gateway user cannot rewrite the plugin (§130.15).
+    if touch /opt/openfathom/baked-plugins/google/.of-write-probe 2>/dev/null; then
+      echo "::error title=Baked plugin is writable::$(id -un) can write into /opt/openfathom/baked-plugins/google"
+      exit 1
+    fi
+    echo "fallback smoke: the baked plugin is not writable by $(id -un) -- ok"
+    # The design's barrier against the gateway's plugin auto-update: a link with no
+    # install sidecar and no .git is MANUAL, "not auto-updatable" (hermes_cli/plugins_updates.py).
+    HERMES_HOME="$pos" /opt/hermes/.venv/bin/python - <<'PY'
+    import os, sys
+    from pathlib import Path
+    from hermes_cli.plugins_provenance import plugins_provenance
+    from hermes_cli.plugins_updates import check_local_provenance
+    rows = [p for p in plugins_provenance(Path(os.environ["HERMES_HOME"]) / "plugins") if p.name == "google"]
+    reasons = [check_local_provenance(p).reason for p in rows]
+    print(f"provenance google: {reasons}")
+    if reasons != ["no provenance; not auto-updatable"]:
+        print("::error title=Baked plugin is auto-updatable::the google copy is not MANUAL: " + repr(reasons))
+        sys.exit(1)
+    PY
     echo "capability smoke: fallback provider gemini resolves (plugin google $(cat /opt/openfathom/baked-plugins/google.sha)) -- ok"
 
 jobs:
@@ -257,7 +278,7 @@ jobs:
         run: docker run --rm --network none --entrypoint /opt/hermes/.venv/bin/python of-agent:cloudrun -c "$OF_CAPABILITY_SMOKE"
 
       - name: Fallback provider resolves in the image (gemini, from the baked google plugin)
-        run: docker run --rm --network none --entrypoint bash of-agent:cloudrun -c "$OF_FALLBACK_SMOKE"
+        run: docker run --rm --network none --user hermes --entrypoint bash of-agent:cloudrun -c "$OF_FALLBACK_SMOKE"
 
       # openfathom-meta ENG-171 (2026-10-17): the entrypoint's config writers are python
       # heredocs that test-cloudrun-entrypoint.sh can only grep -- and `hermes config set
@@ -490,7 +511,7 @@ jobs:
         run: docker run --rm --network none --entrypoint /opt/hermes/.venv/bin/python of-agent:cloudrun -c "$OF_CAPABILITY_SMOKE"
 
       - name: Fallback provider resolves in the image (gemini, from the baked google plugin)
-        run: docker run --rm --network none --entrypoint bash of-agent:cloudrun -c "$OF_FALLBACK_SMOKE"
+        run: docker run --rm --network none --user hermes --entrypoint bash of-agent:cloudrun -c "$OF_FALLBACK_SMOKE"
 
       # openfathom-meta ENG-411. Authentication comes AFTER both builds, never before: the
       # auth action writes its credential config (gha-creds-*.json) to the workspace root,

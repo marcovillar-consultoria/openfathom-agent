@@ -132,15 +132,16 @@ RUN set -eu; \
 # so a rename upstream turns the build red instead of silently re-enabling them.
 ENV HERMES_DISABLE_LAZY_INSTALLS=1
 
-# The Google model-provider plugin, baked (openfathom-meta of-13 §130.8-130.11). Upstream
+# The Google model-provider plugin, baked (openfathom-meta of-13 §130.8-130.15). Upstream
 # 009e20cfc1d (2026-12-08) moved the Gemini provider out of core into the catalog plugin
 # `google`, installed on demand -- which the line above turns off. Without it the Sonda's
 # inference fallback (fallback_providers = gemini, scripts/cloudrun-entrypoint.sh) is off.
 # Fetched here, at the repo/sha/subdir of THIS image's plugin-catalog/google.yaml (not the
 # live catalog the installer may prefer), so a sync that bumps the pin bumps the plugin.
 # No .install-metadata.json on purpose: without provenance the gateway's plugin
-# auto-update leaves it alone ("no provenance; not auto-updatable"). The entrypoint copies
-# it into $HERMES_HOME/plugins/ at boot (of_baked_plugins), after the bridges plugins.
+# auto-update leaves it alone ("no provenance; not auto-updatable"). The entrypoint links
+# it into $HERMES_HOME/plugins/ at boot (of_baked_plugins), after the bridges plugins; it
+# stays root-owned here, so the gateway (the `hermes` user) cannot rewrite it.
 # Build-time network: github.com, at the exact sha.
 RUN set -eu; \
     cat=/opt/hermes/plugin-catalog/google.yaml; \
@@ -152,7 +153,8 @@ RUN set -eu; \
     git -C "$tmp" fetch -q --depth 1 "$repo" "$sha"; \
     git -C "$tmp" checkout -q FETCH_HEAD; \
     test "$(git -C "$tmp" rev-parse HEAD)" = "$sha" || { echo "fetched HEAD is not $sha" >&2; exit 1; }; \
-    grep -qx 'name: google' "$tmp/$sub/plugin.yaml"; grep -qx 'kind: model-provider' "$tmp/$sub/plugin.yaml"; \
+    grep -qx 'name: google' "$tmp/$sub/plugin.yaml" || { echo "$sub/plugin.yaml at $sha is not 'name: google'" >&2; exit 1; }; \
+    grep -qx 'kind: model-provider' "$tmp/$sub/plugin.yaml" || { echo "$sub/plugin.yaml at $sha is not 'kind: model-provider'" >&2; exit 1; }; \
     mkdir -p /opt/openfathom/baked-plugins; rm -rf /opt/openfathom/baked-plugins/google; \
     cp -a "$tmp/$sub" /opt/openfathom/baked-plugins/google; \
     rm -rf /opt/openfathom/baked-plugins/google/.git; printf '%s\n' "$sha" > /opt/openfathom/baked-plugins/google.sha; \

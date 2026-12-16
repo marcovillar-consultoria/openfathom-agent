@@ -1255,7 +1255,7 @@ probe_ro_claim() { # <entrypoint> -> "survived" if, with chmod neutralised, the 
 }
 if [[ "$(id -u)" -ne 0 ]]; then
   ro_mutant "of_make_read_only without chmod -R a-w" 's/^  chmod -R a-w "\$dest" 2>\/dev\/null || true$/  :/' probe_ro_helper
-  ro_mutant "(read-only) claimed without the find" 's/^  w="\$(find "\$dest" -perm \/222 -print -quit 2>\/dev\/null)"$/  w=""/' probe_ro_claim
+  ro_mutant "(read-only) claimed without the find" 's/^  w="\$(find "\$dest" ! -type l -perm \/222 -print -quit 2>\/dev\/null)"$/  w=""/' probe_ro_claim
 fi
 # ENG-361: the scripts lock.
 probe_scripts() { # <entrypoint> -> "survived" if the scripts fence still holds
@@ -3006,7 +3006,8 @@ unset OF_MEMORIES_GENERATION_FILE HERMES_HOME HERMES_MEMORIES_OBJECT
 # ---------------------------------------------------------------------------
 # openfathom-meta of-13 §130.8-130.11: the `google` model-provider plugin left core
 # (upstream 009e20cfc1d) and on-demand installs are off here (ENG-332), so the image bakes
-# it and of_baked_plugins copies it into $HERMES_HOME/plugins/ at boot. Each property
+# it and of_baked_plugins links it into $HERMES_HOME/plugins/ at boot (a link, not a copy:
+# §130.15). Each property
 # below is run on the function extracted from the shipped entrypoint, and each has a
 # mutant that must turn it red.
 # ---------------------------------------------------------------------------
@@ -3022,15 +3023,18 @@ mk_baked_root() { # <root> -- what Dockerfile.cloudrun leaves: google/plugin.yam
   printf 'b39209a8450d8c67adcc25a6f988574574681da1\n' > "$1/google.sha"
 }
 bake_run() { # <home> <root> -> stdout+stderr of one call; rc on the last line
-  ( export HERMES_HOME="$1" OF_BAKED_PLUGINS_DIR="$2"; of_baked_plugins; echo "rc=$?" ) 2>&1
+  # Under the entrypoint's own `set -euo pipefail` (case 7's lesson): a failing command
+  # inside the function ends the subshell before `rc=` is printed, as it would end the boot.
+  ( set -euo pipefail; export HERMES_HOME="$1" OF_BAKED_PLUGINS_DIR="$2"; of_baked_plugins; echo "rc=$?" ) 2>&1
 }
-writable_under() { find "$1" -perm /222 -print -quit 2>/dev/null; }
+writable_under() { find "$1" ! -type l -perm /222 -print -quit 2>/dev/null; }
 
 BROOT="$WORK/baked"; mk_baked_root "$BROOT"
 BH="$WORK/bake-home1"; mkdir -p "$BH"
 out="$(bake_run "$BH" "$BROOT")"
-check "baked: plugin.yaml copied"            "yes" "$([[ -f "$BH/plugins/google/plugin.yaml" ]] && echo yes || echo no)"
-check "baked: line names the sha, read-only" "1"   "$(grep -c '^\[of-plugins\] baked google b39209a8450d8c67adcc25a6f988574574681da1 (read-only)$' <<<"$out")"
+check "baked: plugin.yaml reachable"         "yes" "$([[ -f "$BH/plugins/google/plugin.yaml" ]] && echo yes || echo no)"
+check "baked: a link to the baked dir"       "$BROOT/google" "$([[ -L "$BH/plugins/google" ]] && readlink "$BH/plugins/google")"
+check "baked: line names the sha, read-only" "1"   "$(grep -c "^\[of-plugins\] baked google b39209a8450d8c67adcc25a6f988574574681da1 (link to $BROOT/google) (read-only)\$" <<<"$out")"
 check "baked: plugins dir left read-only"    ""    "$(writable_under "$BH/plugins")"
 check "baked: rc 0"                          "1"   "$(grep -cx 'rc=0' <<<"$out")"
 
@@ -3042,6 +3046,12 @@ check "missing source: boot goes on (rc 0)"  "1"   "$(grep -cx 'rc=0' <<<"$out")
 BR2="$WORK/baked-noyaml"; mkdir -p "$BR2/google"
 out="$(bake_run "$WORK/bake-home3" "$BR2")"
 check "source without plugin.yaml: ERROR"    "1"   "$(grep -c '^\[of-plugins\] ERROR baked plugin google missing' <<<"$out")"
+check "source without plugin.yaml: rc 0"     "1"   "$(grep -cx 'rc=0' <<<"$out")"
+
+BR5="$WORK/baked-nosha"; mkdir -p "$BR5/google"; printf 'name: google\n' > "$BR5/google/plugin.yaml"
+out="$(bake_run "$WORK/bake-home9" "$BR5")"
+check "no .sha file: linked, sha unknown"    "1"   "$(grep -c "^\[of-plugins\] baked google unknown (link to $BR5/google) (read-only)\$" <<<"$out")"
+check "no .sha file: boot goes on (rc 0)"    "1"   "$(grep -cx 'rc=0' <<<"$out")"
 
 BR3="$WORK/baked-file"; mkdir -p "$BR3"; printf 'x\n' > "$BR3/google"
 out="$(bake_run "$WORK/bake-home4" "$BR3")"
@@ -3051,14 +3061,17 @@ BH="$WORK/bake-home5"; mkdir -p "$BH"   # no plugins/ yet: created
 out="$(bake_run "$BH" "$BROOT")"
 check "HERMES_HOME without plugins/: created" "yes" "$([[ -d "$BH/plugins/google" ]] && echo yes || echo no)"
 
-if [[ "$(id -u)" -ne 0 ]]; then   # root ignores the mode, so this case needs a non-root runner
-  BH="$WORK/bake-home6"; mkdir -p "$BH/plugins"; chmod 0555 "$BH" "$BH/plugins"
-  cp() { return 1; }   # the copy fails as on a full tmpfs; chmod u+w on dest is not enough
-  out="$(bake_run "$BH" "$BROOT")"; unset -f cp
-  check "copy fails: ERROR line"              "1"  "$(grep -c '^\[of-plugins\] ERROR baked plugin google could not be copied' <<<"$out")"
-  check "copy fails: boot goes on (rc 0)"     "1"  "$(grep -cx 'rc=0' <<<"$out")"
-  chmod -R u+w "$BH"
-fi
+BH="$WORK/bake-home6"; mkdir -p "$BH/plugins"
+ln() { return 1; }   # the link fails (a read-only or full plugins dir)
+out="$(bake_run "$BH" "$BROOT")"; unset -f ln
+check "link fails: ERROR line"                "1"  "$(grep -c '^\[of-plugins\] ERROR baked plugin google could not be linked' <<<"$out")"
+check "link fails: boot goes on (rc 0)"       "1"  "$(grep -cx 'rc=0' <<<"$out")"
+
+BH="$WORK/bake-home10"; mkdir -p "$BH/plugins/google"   # the name is already taken
+out="$(bake_run "$BH" "$BROOT")"
+check "destination exists: ERROR line"        "1"  "$(grep -c '^\[of-plugins\] ERROR baked plugin google could not be linked' <<<"$out")"
+check "destination exists: no nested link"    "no" "$([[ -e "$BH/plugins/google/google" ]] && echo yes || echo no)"
+check "destination exists: rc 0"              "1"  "$(grep -cx 'rc=0' <<<"$out")"
 
 # The order, run for real: the bridges fetch REPLACES $HERMES_HOME/plugins (rm -rf), so a
 # copy made before it is gone; the one made after it survives, read-only.
@@ -3071,9 +3084,10 @@ reset_stub; LIVE="$PLUG_OK"
 ( export HERMES_HOME="$BH" OF_BAKED_PLUGINS_DIR="$BROOT"; of_plugins_fetch "$BH/plugins" >/dev/null 2>&1; of_baked_plugins >/dev/null 2>&1 )
 check "order: baked AFTER the fetch stays"    "yes" "$([[ -f "$BH/plugins/google/plugin.yaml" && -f "$BH/plugins/delegation-tasks/plugin.yaml" ]] && echo yes || echo no)"
 check "order: both left read-only"            ""    "$(writable_under "$BH/plugins")"
-# ... and the shipped entrypoint calls it after the fetch, outside the HERMES_PLUGINS_OBJECT block.
-bake_order() { awk '/if of_plugins_fetch "\$of_plugins_dir"; then/{f=NR} /^    of_baked_plugins$/{b=NR} END{print (f && b && b>f) ? "after" : "not-after"}' "$1"; }
-check "entrypoint: called after the fetch"    "after" "$(bake_order "$ENTRYPOINT")"
+# ... and the shipped entrypoint calls it after the `fi` that closes the HERMES_PLUGINS_OBJECT
+# block (the fetch is inside that block), so a boot without delivered plugins still gets it.
+bake_order() { awk '/^    if \[\[ -n "\$\{HERMES_PLUGINS_OBJECT:-\}"/{o=NR} o && !c && NR>o && /^    fi$/{c=NR} /^    of_baked_plugins$/{b=NR} END{print (o && c && b>c) ? "after" : "not-after"}' "$1"; }
+check "entrypoint: called after the plugins block" "after" "$(bake_order "$ENTRYPOINT")"
 
 echo "== mutants: of_baked_plugins =="
 bake_mutant() { # <label> <sed-expr> <check-cmd producing "red" when the mutant is caught>
@@ -3085,14 +3099,32 @@ bake_mutant() { # <label> <sed-expr> <check-cmd producing "red" when the mutant 
 caught_copy='BH=$(mktemp -d -p "$WORK"); bake_run "$BH" "$BROOT" >/dev/null; [[ -f "$BH/plugins/google/plugin.yaml" ]] && echo green || echo red'
 caught_lock='BH=$(mktemp -d -p "$WORK"); bake_run "$BH" "$BROOT" >/dev/null; [[ -z "$(writable_under "$BH/plugins")" ]] && echo green || echo red'
 caught_error='o=$(bake_run "$(mktemp -d -p "$WORK")" "$WORK/no-such-root"); grep -q "^\[of-plugins\] ERROR baked plugin google missing" <<<"$o" && echo green || echo red'
-bake_mutant "mutant: the copy removed"          's/if ! cp -a "\$src" "\${dest}\/\${name}" 2>\/dev\/null; then/if false; then/'  "$caught_copy"
+caught_nosha='o=$(bake_run "$(mktemp -d -p "$WORK")" "$BR5"); grep -qx "rc=0" <<<"$o" && echo green || echo red'
+bake_mutant "mutant: the link removed"          's/if ! ln -sT "\$src" "\${dest}\/\${name}" 2>\/dev\/null; then/if false; then/'  "$caught_copy"
+caught_nested='BH=$(mktemp -d -p "$WORK"); mkdir -p "$BH/plugins/google"; bake_run "$BH" "$BROOT" >/dev/null; [[ -e "$BH/plugins/google/google" ]] && echo red || echo green'
+bake_mutant "mutant: ln without -T"             's/ln -sT /ln -s /' "$caught_nested"
 bake_mutant "mutant: the re-lock removed"       's/\$(of_make_read_only "\$dest" of-plugins)"$/"/'                              "$caught_lock"
+bake_mutant "mutant: the || true on the sha read dropped" 's/ 2>\/dev\/null || true)"$/ 2>\/dev\/null)"/' "$caught_nosha"
 bake_mutant "mutant: the missing-source ERROR silenced" 's/echo "\[of-plugins\] ERROR baked plugin \${name} missing from the image/echo "[of-plugins] baked plugin ${name} missing from the image/' "$caught_error"
 moved="$WORK/entry-moved.sh"
 awk '/^    of_baked_plugins$/{next} /if of_plugins_fetch "\$of_plugins_dir"; then/{print "    of_baked_plugins"} {print}' "$ENTRYPOINT" > "$moved"
 if cmp -s "$moved" "$ENTRYPOINT"; then bad "mutant: call moved before the fetch -- did not apply"
 elif [[ "$(bake_order "$moved")" == "not-after" ]]; then ok "mutant: call moved before the fetch"
 else bad "mutant: call moved before the fetch -- survived"; fi
+inside="$WORK/entry-inside.sh"   # after the fetch, but inside the HERMES_PLUGINS_OBJECT block
+# Same indentation as the real call, so it is caught by its position and not by a pattern miss.
+awk 'BEGIN{o=0} /^    of_baked_plugins$/{next} /^    if \[\[ -n "\$\{HERMES_PLUGINS_OBJECT:-\}"/{o=1} o==1 && /^    fi$/{print "    of_baked_plugins"; o=2} {print}' "$ENTRYPOINT" > "$inside"
+if cmp -s "$inside" "$ENTRYPOINT"; then bad "mutant: call moved inside the plugins block -- did not apply"
+elif [[ "$(bake_order "$inside")" == "not-after" ]]; then ok "mutant: call moved inside the plugins block"
+else bad "mutant: call moved inside the plugins block -- survived"; fi
+# of_make_read_only without its `! -type l`: the link (mode 0777) is reported as writable,
+# so the baked line loses its "(read-only)" -- the honest case must keep it.
+ro_mut="$WORK/ro-mut.sh"
+awk '/^of_make_read_only\(\) \{/{p=1} p{print} p&&/^\}$/{exit}' "$ENTRYPOINT" | sed 's/find "\$dest" ! -type l -perm/find "$dest" -perm/' > "$ro_mut"
+if ! grep -q 'find "\$dest" -perm' "$ro_mut"; then bad "mutant: of_make_read_only counts links -- did not apply"
+elif ( source "$ro_mut"; BH=$(mktemp -d -p "$WORK"); bake_run "$BH" "$BROOT" ) | grep -q '(read-only)$'; then
+  bad "mutant: of_make_read_only counts links -- survived"
+else ok "mutant: of_make_read_only counts links"; fi
 unset HERMES_HOME OF_BAKED_PLUGINS_DIR
 
 echo

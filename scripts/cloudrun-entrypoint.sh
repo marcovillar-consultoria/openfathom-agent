@@ -260,7 +260,9 @@ of_skills_fetch() {
 of_make_read_only() {
   local dest="$1" tag="$2" item="${3:-ENG-338}" w
   chmod -R a-w "$dest" 2>/dev/null || true
-  w="$(find "$dest" -perm /222 -print -quit 2>/dev/null)"
+  # ! -type l: the mode of a link is always 0777 and says nothing about its target
+  # (of_baked_plugins links to a root-owned directory, openfathom-meta of-13 §130.15).
+  w="$(find "$dest" ! -type l -perm /222 -print -quit 2>/dev/null)"
   if [[ -z "$w" ]]; then
     printf ' (read-only)'
   else
@@ -417,21 +419,23 @@ print(f"{extracted} extracted, {len(refused)} refused")
 PYEOF
 }
 
-# ADR-052. Fetch the OpenFathom plugin tarball and extract it into $1 -- a
-# $HERMES_HOME/plugins/ directory Hermes scans for user plugins. Returns non-zero (and
-# says why) unless the directory ends up with at least one plugin.yaml; the caller uses
-# that to decide whether to enable the plugin. Same transport and same fail-loud contract
-# as of_skills_fetch: a 404 means the publish step was skipped, not a normal first boot.
-# openfathom-meta of-13 §130.8-130.11. Upstream 009e20cfc1d (2026-12-08) moved the Gemini
+# openfathom-meta of-13 §130.8-130.15. Upstream 009e20cfc1d (2026-12-08) moved the Gemini
 # provider out of core into the catalog plugin `google`, which the left-core migration
 # installs on demand -- off in this image (HERMES_DISABLE_LAZY_INSTALLS, ENG-332). Core
 # counts a plugin installed when $HERMES_HOME/plugins/<name> is a directory
 # (hermes_cli/left_core_migration/homes.py plugin_present), and $HERMES_HOME is a tmpfs on
-# the VM, so Dockerfile.cloudrun bakes the plugin outside it and this copies it in. Called
-# AFTER the bridges plugins block: of_plugins_fetch replaces $HERMES_HOME/plugins
-# wholesale (rm -rf), so a copy made before it is gone by the time the gateway starts.
-# Re-locks the directory (ENG-338). Never fails the boot: the primary model works without
-# the fallback, and the [of-plugins] ERROR line is what boot_load_failure alerts on.
+# the VM, so Dockerfile.cloudrun bakes the plugin outside it and this LINKS it in. A link
+# and not a copy (the Tech Lead's decision, §130.15): core stages a provider plugin by
+# copytree (which keeps the mode) and an os.rename into another directory
+# (providers/plugin_reload.py _snapshot), and renaming a directory needs write permission
+# on it, so a copy locked by of_make_read_only failed with EACCES as `hermes` and the
+# provider never loaded. The target of the link is root-owned, so the gateway cannot
+# rewrite the plugin at all (stronger than the a-w of ENG-338), and nothing is written to
+# the tmpfs. Called AFTER the bridges plugins block: of_plugins_fetch replaces
+# $HERMES_HOME/plugins wholesale (rm -rf), so a link made before it is gone by the time
+# the gateway starts. `ln -T` fails on an existing destination instead of linking inside
+# it. Re-locks the directory (ENG-338). Never fails the boot: the primary model works
+# without the fallback, and the [of-plugins] ERROR line is what boot_load_failure alerts on.
 of_baked_plugins() {
   local root="${OF_BAKED_PLUGINS_DIR:-/opt/openfathom/baked-plugins}" name="google"
   local src="${root}/google" dest="${HERMES_HOME:-/opt/data}/plugins" sha
@@ -440,18 +444,24 @@ of_baked_plugins() {
          "the gateway starts without the Gemini fallback" >&2
     return 0
   fi
-  sha="$(head -c 40 "${root}/${name}.sha" 2>/dev/null)"
+  # `|| true`: under the `set -euo pipefail` this file opens with, a failed assignment
+  # would end the boot here with no line at all (openfathom-meta of-13 §130.15).
+  sha="$(head -c 40 "${root}/${name}.sha" 2>/dev/null || true)"
   mkdir -p "$dest" 2>/dev/null || true
   chmod u+w "$dest" 2>/dev/null || true
-  if ! cp -a "$src" "${dest}/${name}" 2>/dev/null; then
-    rm -rf "${dest:?}/${name}" 2>/dev/null || true
-    echo "[of-plugins] ERROR baked plugin ${name} could not be copied into ${dest} --" \
+  if ! ln -sT "$src" "${dest}/${name}" 2>/dev/null; then
+    echo "[of-plugins] ERROR baked plugin ${name} could not be linked into ${dest} --" \
          "the gateway starts without the Gemini fallback$(of_make_read_only "$dest" of-plugins)" >&2
     return 0
   fi
-  echo "[of-plugins] baked ${name} ${sha:-unknown}$(of_make_read_only "$dest" of-plugins)"
+  echo "[of-plugins] baked ${name} ${sha:-unknown} (link to ${src})$(of_make_read_only "$dest" of-plugins)"
 }
 
+# ADR-052. Fetch the OpenFathom plugin tarball and extract it into $1 -- a
+# $HERMES_HOME/plugins/ directory Hermes scans for user plugins. Returns non-zero (and
+# says why) unless the directory ends up with at least one plugin.yaml; the caller uses
+# that to decide whether to enable the plugin. Same transport and same fail-loud contract
+# as of_skills_fetch: a 404 means the publish step was skipped, not a normal first boot.
 of_plugins_fetch() {
   local dest="$1" tok code tarball="${TMPDIR:-/tmp}/of-plugins.tar.gz"
   tok="$(of_metadata_token)" || { echo "[of-plugins] WARN: no metadata token" >&2; return 1; }
@@ -2392,8 +2402,8 @@ print("lazy_installs_allowed=" + allowed, "anydoc=" + ("present" if importlib.ut
     # same container), so it actually activates through the same
     # resolve_provider_client() that rejected vertex. Auth is a plain
     # GEMINI_API_KEY env var (the `google` catalog plugin since upstream 009e20cfc1d,
-    # 2026-12-08, baked by Dockerfile.cloudrun and copied by of_baked_plugins; it was
-    # plugins/model-providers/gemini/__init__.py in core) -- no entrypoint translation
+    # 2026-12-08, baked by Dockerfile.cloudrun and linked in by of_baked_plugins; it was
+    # plugins/model-providers/google/api_key.py in core) -- no entrypoint translation
     # needed, same class as ANTHROPIC_API_KEY/OPENROUTER_API_KEY above. Model slug
     # is bare `gemini-3.6-flash`, no `google/` prefix -- that prefix is specific to
     # Vertex's OpenAI-compatible path, not the AI Studio native endpoint
