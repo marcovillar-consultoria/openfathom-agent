@@ -156,7 +156,7 @@ env:
     echo "$line"
     case "$line" in
       "[of-plugins] baked google "*) ;;
-      *) echo "::error title=Baked plugin not copied::of_baked_plugins printed: $line"; exit 1 ;;
+      *) echo "::error title=Baked plugin not linked::of_baked_plugins printed: $line"; exit 1 ;;
     esac
     rc=0; resolve "$pos" || rc=$?
     if [ "$rc" != 0 ]; then
@@ -180,7 +180,7 @@ env:
     reasons = [check_local_provenance(p).reason for p in rows]
     print(f"provenance google: {reasons}")
     if reasons != ["no provenance; not auto-updatable"]:
-        print("::error title=Baked plugin is auto-updatable::the google copy is not MANUAL: " + repr(reasons))
+        print("::error title=Baked plugin is auto-updatable::the google link is not MANUAL: " + repr(reasons))
         sys.exit(1)
     PY
     echo "capability smoke: fallback provider gemini resolves (plugin google $(cat /opt/openfathom/baked-plugins/google.sha)) -- ok"
