@@ -91,35 +91,16 @@ env:
     else:
         print("absence smoke: lazy installs refused -- ok")
     # Upstream moved tools/read_extract.py to tools/builtin/files/extract.py (#167492,
-    # 2026-12-11) with no compat alias. Try the new path, then the old one. Fall back only
-    # when the module itself (or a parent package) does not exist: a module that exists
-    # and fails to import is a broken check, not a reason to test the other path. If no
-    # path imports, say so as its own verdict instead of a bare traceback that would also
-    # hide the ::error lines above. The ok line names the module that answered.
-    # TODO(openfathom-meta ENG-332): drop the tools.read_extract path once cloudrun has
-    # merged the 2026-12-14 sync.
-    is_extractable_document = None
-    used_module = None
+    # 2026-12-11) with no compat alias; cloudrun has it since the 2026-12-14 sync, so the
+    # old path is gone from this check. A failed import is its own verdict line instead of
+    # a bare traceback that would also hide the ::error lines above.
+    used_module = "tools.builtin.files.extract"
     broken = []
-    import_errors = []
-    for module_name in ("tools.builtin.files.extract", "tools.read_extract"):
-        parts = module_name.split(".")
-        own_names = {".".join(parts[:i]) for i in range(1, len(parts) + 1)}
-        try:
-            is_extractable_document = importlib.import_module(module_name).is_extractable_document
-            used_module = module_name
-            break
-        except ModuleNotFoundError as exc:
-            if exc.name in own_names:
-                import_errors.append(f"{module_name}: not found")
-                continue
-            broken.append(f"{module_name} exists but fails to import: {type(exc).__name__}: {exc}")
-            break
-        except Exception as exc:
-            broken.append(f"{module_name} exists but fails to import: {type(exc).__name__}: {exc}")
-            break
-    if is_extractable_document is None and not broken:
-        broken.append("cannot import is_extractable_document -- " + "; ".join(import_errors))
+    try:
+        is_extractable_document = importlib.import_module(used_module).is_extractable_document
+    except Exception as exc:
+        is_extractable_document = None
+        broken.append(f"cannot import is_extractable_document from {used_module}: {type(exc).__name__}: {exc}")
     if is_extractable_document is not None:
         if is_extractable_document("/x.pdf"):
             absent.append(f"read_file treats .pdf as an extractable document ({used_module})")
@@ -130,6 +111,79 @@ env:
     for line in broken:
         print(f"::error title=Absence smoke cannot run (ENG-332)::{line}")
     raise SystemExit(1 if missing or absent or broken else 0)
+
+  # openfathom-meta of-13 §130.8. Upstream 009e20cfc1d (2026-12-08) moved the Google
+  # provider out of core into the `google` catalog plugin, and lazy installs are off
+  # (ENG-332), so Dockerfile.cloudrun bakes the plugin and the entrypoint's
+  # of_baked_plugins links it into $HERMES_HOME/plugins at boot. This runs THAT function,
+  # taken from the entrypoint the image ships, inside the image just built, then resolves
+  # the fallback provider through resolve_provider_client, the call try_activate_fallback
+  # makes (the ENG-83 comment in the entrypoint). The negative half resolves it in a home
+  # with no copy and requires exit 3, "no client": an import error exits 1 and fails the
+  # step instead of passing as a negative. Scope: the fallback provider only. The primary
+  # (openrouter) and the auxiliaries (anthropic) are core providers set by openfathom-infra
+  # (environments/prod/main.tf, HERMES_INFERENCE_PROVIDER and HERMES_AUX_PROVIDER), which
+  # this CI does not read; they are not resolved here. It runs as `hermes`, the user the
+  # entrypoint runs as in production (s6-setuidgid).
+  OF_FALLBACK_SMOKE: |
+    set -euo pipefail
+    cd /opt/hermes
+    export HERMES_DISABLE_LAZY_INSTALLS=1
+    ep=/opt/hermes/scripts/cloudrun-entrypoint.sh
+    ext() { awk -v f="$1" '$0 ~ "^"f"\\(\\) \\{" {p=1} p {print} p && /^\}$/ {exit}' "$ep"; }
+    for f in of_make_read_only of_baked_plugins; do
+      ext "$f" > "/tmp/$f.sh"; source "/tmp/$f.sh"
+      declare -F "$f" > /dev/null || { echo "::error title=Fallback smoke cannot run::$f is not defined in $ep"; exit 1; }
+    done
+    resolve() {
+      HERMES_HOME="$1" GEMINI_API_KEY=fake-key-for-ci /opt/hermes/.venv/bin/python - <<'PY'
+    import sys
+    from agent.auxiliary_client import resolve_provider_client
+    # The model of the entrypoint's `Set fallback_providers` line.
+    client, model = resolve_provider_client("gemini", model="gemini-3.6-flash")
+    print(f"resolve gemini: client={type(client).__name__ if client is not None else None} model={model!r}")
+    sys.exit(0 if client is not None else 3)
+    PY
+    }
+    neg=$(mktemp -d); rc=0; resolve "$neg" || rc=$?
+    if [ "$rc" != 3 ]; then
+      echo "::error title=Fallback smoke negative half::gemini with no google plugin exited $rc, expected 3 (no client) -- the positive half would prove nothing"
+      exit 1
+    fi
+    echo "fallback smoke: gemini does not resolve without the google plugin -- ok (negative half)"
+    pos=$(mktemp -d)
+    line=$(HERMES_HOME="$pos" of_baked_plugins 2>&1)
+    echo "$line"
+    case "$line" in
+      "[of-plugins] baked google "*) ;;
+      *) echo "::error title=Baked plugin not linked::of_baked_plugins printed: $line"; exit 1 ;;
+    esac
+    rc=0; resolve "$pos" || rc=$?
+    if [ "$rc" != 0 ]; then
+      echo "::error title=Fallback provider does not resolve::gemini with the baked google plugin exited $rc"
+      exit 1
+    fi
+    # The link's target is root-owned: the gateway user cannot rewrite the plugin (§130.15).
+    if touch /opt/openfathom/baked-plugins/google/.of-write-probe 2>/dev/null; then
+      echo "::error title=Baked plugin is writable::$(id -un) can write into /opt/openfathom/baked-plugins/google"
+      exit 1
+    fi
+    echo "fallback smoke: the baked plugin is not writable by $(id -un) -- ok"
+    # The design's barrier against the gateway's plugin auto-update: a link with no
+    # install sidecar and no .git is MANUAL, "not auto-updatable" (hermes_cli/plugins_updates.py).
+    HERMES_HOME="$pos" /opt/hermes/.venv/bin/python - <<'PY'
+    import os, sys
+    from pathlib import Path
+    from hermes_cli.plugins_provenance import plugins_provenance
+    from hermes_cli.plugins_updates import check_local_provenance
+    rows = [p for p in plugins_provenance(Path(os.environ["HERMES_HOME"]) / "plugins") if p.name == "google"]
+    reasons = [check_local_provenance(p).reason for p in rows]
+    print(f"provenance google: {reasons}")
+    if reasons != ["no provenance; not auto-updatable"]:
+        print("::error title=Baked plugin is auto-updatable::the google link is not MANUAL: " + repr(reasons))
+        sys.exit(1)
+    PY
+    echo "capability smoke: fallback provider gemini resolves (plugin google $(cat /opt/openfathom/baked-plugins/google.sha)) -- ok"
 
 jobs:
   validate-scope:
@@ -222,6 +276,9 @@ jobs:
 
       - name: Capability smoke test (every SDK the Sonda reaches is baked in)
         run: docker run --rm --network none --entrypoint /opt/hermes/.venv/bin/python of-agent:cloudrun -c "$OF_CAPABILITY_SMOKE"
+
+      - name: Fallback provider resolves in the image (gemini, from the baked google plugin)
+        run: docker run --rm --network none --user hermes --entrypoint bash of-agent:cloudrun -c "$OF_FALLBACK_SMOKE"
 
       # openfathom-meta ENG-171 (2026-10-17): the entrypoint's config writers are python
       # heredocs that test-cloudrun-entrypoint.sh can only grep -- and `hermes config set
@@ -352,16 +409,19 @@ jobs:
                   return r.returncode, f.read_text(), r.stdout + r.stderr
 
           def verdicts(code):
-              """name -> passed, over the six cases."""
+              """name -> passed, over the seven cases."""
               v = {}
+              # openfathom-meta ENG-196 (e): the old stanza goes and no new one is written,
+              # so the whole file is the header and the three assignments.
+              bumped = (HEADER + f'hermes_agent_image          = "{IMG}@{D}"\n'
+                        f'bridges_image               = "{BR}@{B}"\n'
+                        f'hermes_agent_image_previous = "{IMG}@{A}"\n')
               honest = tfvars(A, f"{IMG}@{C}")
               rc, txt, _ = run(code, honest, D)
-              body = txt.split("# <<< promote-bot\n", 1)[-1]
-              v["the real case moves exactly the pin and the previous pin"] = (
-                  rc == 0 and txt.startswith(HEADER) and body ==
-                  f'hermes_agent_image          = "{IMG}@{D}"\n'
-                  f'bridges_image               = "{BR}@{B}"\n'
-                  f'hermes_agent_image_previous = "{IMG}@{A}"\n')
+              v["the real case moves exactly the pin and the previous pin, and drops the stanza"] = (
+                  rc == 0 and txt == bumped)
+              rc, txt, _ = run(code, honest.replace(MARK, ""), D)
+              v["a tfvars with no stanza is bumped the same, and gets none"] = rc == 0 and txt == bumped
               for name, text in [
                   ("a missing previous pin is refused", tfvars(A, None)),
                   ("two previous pins are refused", tfvars(A, f"{IMG}@{C}", f'hermes_agent_image_previous = "{IMG}@{C}"\n')),
@@ -384,11 +444,19 @@ jobs:
                   fails.append(name)
 
           # The mutants: each must turn at least the named case red.
+          REAL = "the real case moves exactly the pin and the previous pin, and drops the stanza"
           MUTANTS = [
               ("without the previous-pin rewrite", "text, n_rewritten = prev_pat.subn(",
-               "n_rewritten = 1; _unused = (", "the real case moves exactly the pin and the previous pin"),
+               "n_rewritten = 1; _unused = (", REAL),
               ("without the refusal", "if n_rewritten != 1:", "if False:",
                "a missing previous pin is refused"),
+              # ENG-196 (e): the stale stanza left above the pin.
+              ("without the stanza removal", 'text = re.sub(re.escape(BEGIN) + r".*?"',
+               '_unused = re.sub(re.escape(BEGIN) + r".*?"', REAL),
+              # ENG-196 (e) reverted: a stanza written again above the pin.
+              ("with a stanza written again", 'text = text[:m.start()] + m.group("lead")',
+               'text = text[:m.start()] + BEGIN + "\\n" + END + "\\n" + m.group("lead")',
+               "a tfvars with no stanza is bumped the same, and gets none"),
           ]
           for label, old, new, must_fail in MUTANTS:
               if CODE.count(old) != 1:
@@ -402,7 +470,7 @@ jobs:
 
           if fails:
               sys.exit(f"promote-bump-test: {len(fails)} failure(s)")
-          print("promote-bump-test: OK (6 cases, 2 mutants killed)")
+          print("promote-bump-test: OK (7 cases, 4 mutants killed)")
           TEST
 
   build:
@@ -441,6 +509,9 @@ jobs:
       # `promote` never opens a PR for it.
       - name: Capability smoke test (every SDK the Sonda reaches is baked in)
         run: docker run --rm --network none --entrypoint /opt/hermes/.venv/bin/python of-agent:cloudrun -c "$OF_CAPABILITY_SMOKE"
+
+      - name: Fallback provider resolves in the image (gemini, from the baked google plugin)
+        run: docker run --rm --network none --user hermes --entrypoint bash of-agent:cloudrun -c "$OF_FALLBACK_SMOKE"
 
       # openfathom-meta ENG-411. Authentication comes AFTER both builds, never before: the
       # auth action writes its credential config (gha-creds-*.json) to the workspace root,
@@ -623,10 +694,10 @@ jobs:
           # openfathom-meta ENG-401 (a): the digest this promotion replaces becomes the
           # protected rollback target. openfathom-infra keeps `<var>_previous` in the
           # Artifact Registry's keep-deployed policy, so promoting and protecting the way
-          # back are one edit. The line lives OUTSIDE the markers: the stanza below is
-          # regenerated by the promotion bot of either repo and would take it along.
+          # back are one edit. The line lives OUTSIDE the markers: a stanza found below is
+          # removed whole, and would take it along.
           # Anchored like the pin (name AND full registry path). The rewrite below must find
-          # exactly one such line once the stanza is replaced, or nothing is written: missing,
+          # exactly one such line once a stanza is removed, or nothing is written: missing,
           # doubled, on another image or inside the markers all fail loudly -- a promotion
           # that silently leaves its rollback target unprotected is the defect this exists
           # to remove.
@@ -638,37 +709,20 @@ jobs:
               re.MULTILINE,
           )
 
-          # A machine-owned stanza, regenerated (never accumulated) immediately above the
-          # pin. It used to be followed by a line asking a human to rewrite the prose
-          # dossier that sat above it -- and across five consecutive promotions not one
-          # did (openfathom-meta ENG-236). The dossier now lives in docs/promotions.md,
-          # which is append-only, and a later step appends this promotion's facts to it.
+          # openfathom-meta ENG-196, exit (e): this bot no longer writes a promote-bot
+          # stanza. Every fact it carried is in the docs/promotions.md entry a later step
+          # appends, and the stanza is the region both promotion bots rewrote from the same
+          # base, the loser's block lost on every merge. It still REMOVES any stanza it
+          # finds (its own from before (e), or the of-bridges bot's): left in place, a stanza
+          # above this pin would describe the promotion this one replaces.
           BEGIN = "# >>> promote-bot: generated, do not hand-edit between these markers"
           END   = "# <<< promote-bot"
           text = re.sub(re.escape(BEGIN) + r".*?" + re.escape(END) + r"\n", "", text, flags=re.DOTALL)
           ms = list(pat.finditer(text))  # offsets moved if a stanza was just removed
           m  = ms[0]
 
-          stanza = "\n".join([
-              BEGIN,
-              "# Promovido automaticamente (ADR-059).",
-              f"#   tag      {os.environ['IMAGE_TAG']}",
-              f"#   origem   {os.environ['SRC_REPO']}@{os.environ['SRC_SHA']}",
-              f"#   build    {os.environ['RUN_URL']}",
-              f"#   digest   {old}",
-              f"#         -> {digest}",
-              "# Digest lido do Artifact Registry com `gcloud artifacts docker images",
-              "# describe`, nao suposto da tag (ENG-115).",
-              "# O registro factual desta promocao fica em docs/promotions.md, que e",
-              "# append-only (ENG-236); o julgamento humano -- o que a imagem traz, o que",
-              "# conferir depois do apply -- fica no diario de bordo, em",
-              "# openfathom-meta/docs/execution/, achado pelo digest (ENG-305).",
-              END,
-              "",
-          ])
-
-          text = text[:m.start()] + stanza + m.group("lead") + new + m.group("tail") + text[m.end():]
-          # Counted AFTER the stanza was replaced: a previous pin written between the markers
+          text = text[:m.start()] + m.group("lead") + new + m.group("tail") + text[m.end():]
+          # Counted AFTER the stanza was removed: a previous pin written between the markers
           # would otherwise be deleted with the stanza and the promotion would go on.
           text, n_rewritten = prev_pat.subn(lambda p: p.group("lead") + f"{image}@{old}" + p.group("tail"), text)
           if n_rewritten != 1:

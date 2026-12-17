@@ -121,13 +121,44 @@ RUN set -eu; \
 # 34 s, inside the call. What it costs: an extra the image does not carry can no
 # longer arrive at runtime (pm can adopt a new generation in-process, so "it never
 # activated" held for parallel-web, ENG-309, not for every extra); the gateway's
-# left-core plugin migration is off too (hermes_cli/left_core_migration.py), so a
-# future upstream sync that moves a feature the Sonda uses out of core will not
-# install it -- the capability smoke in of-build-image.yml lists what must stay importable. Upstream
+# left-core plugin migration is off too (hermes_cli/left_core_migration/), so an
+# upstream sync that moves a feature the Sonda uses out of core does not install
+# it. It happened: the 2026-12-14 sync took the Google provider out of core
+# (upstream 009e20cfc1d), and the Gemini fallback went off -- the plugin is baked
+# below. The capability smoke in of-build-image.yml lists what must stay importable
+# and resolves the fallback provider. Upstream
 # calls this an internal bridge variable ("Do not put it in .env"); it is set here,
 # in the image, and the build's capability smoke fails if lazy installs are allowed,
 # so a rename upstream turns the build red instead of silently re-enabling them.
 ENV HERMES_DISABLE_LAZY_INSTALLS=1
+
+# The Google model-provider plugin, baked (openfathom-meta of-13 §130.8-130.15). Upstream
+# 009e20cfc1d (2026-12-08) moved the Gemini provider out of core into the catalog plugin
+# `google`, installed on demand -- which the line above turns off. Without it the Sonda's
+# inference fallback (fallback_providers = gemini, scripts/cloudrun-entrypoint.sh) is off.
+# Fetched here, at the repo/sha/subdir of THIS image's plugin-catalog/google.yaml (not the
+# live catalog the installer may prefer), so a sync that bumps the pin bumps the plugin.
+# No .install-metadata.json on purpose: without provenance the gateway's plugin
+# auto-update leaves it alone ("no provenance; not auto-updatable"). The entrypoint links
+# it into $HERMES_HOME/plugins/ at boot (of_baked_plugins), after the bridges plugins; it
+# stays root-owned here, so the gateway (the `hermes` user) cannot rewrite it.
+# Build-time network: github.com, at the exact sha.
+RUN set -eu; \
+    cat=/opt/hermes/plugin-catalog/google.yaml; \
+    repo=$(sed -n 's/^repo: *//p' "$cat"); sha=$(sed -n 's/^sha: *//p' "$cat"); sub=$(sed -n 's/^subdir: *//p' "$cat"); \
+    case "$repo" in https://github.com/*) ;; *) echo "google.yaml: repo is not a github URL: '$repo'" >&2; exit 1 ;; esac; \
+    printf '%s' "$sha" | grep -Eq '^[0-9a-f]{40}$' || { echo "google.yaml: sha is not a 40-hex commit: '$sha'" >&2; exit 1; }; \
+    printf '%s' "$sub" | grep -Eq '^[A-Za-z0-9._-]+$' || { echo "google.yaml: bad subdir: '$sub'" >&2; exit 1; }; \
+    tmp=$(mktemp -d); git -C "$tmp" init -q; \
+    git -C "$tmp" fetch -q --depth 1 "$repo" "$sha"; \
+    git -C "$tmp" checkout -q FETCH_HEAD; \
+    test "$(git -C "$tmp" rev-parse HEAD)" = "$sha" || { echo "fetched HEAD is not $sha" >&2; exit 1; }; \
+    grep -qx 'name: google' "$tmp/$sub/plugin.yaml" || { echo "$sub/plugin.yaml at $sha is not 'name: google'" >&2; exit 1; }; \
+    grep -qx 'kind: model-provider' "$tmp/$sub/plugin.yaml" || { echo "$sub/plugin.yaml at $sha is not 'kind: model-provider'" >&2; exit 1; }; \
+    mkdir -p /opt/openfathom/baked-plugins; rm -rf /opt/openfathom/baked-plugins/google; \
+    cp -a "$tmp/$sub" /opt/openfathom/baked-plugins/google; \
+    rm -rf /opt/openfathom/baked-plugins/google/.git; printf '%s\n' "$sha" > /opt/openfathom/baked-plugins/google.sha; \
+    rm -rf "$tmp"
 
 # hermes-plugins/youtube-transcript (openfathom-bridges, ENG-231) needs
 # youtube-transcript-api, and it is no longer installed here: since the
