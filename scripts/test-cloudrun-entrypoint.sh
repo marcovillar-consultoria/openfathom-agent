@@ -3091,10 +3091,15 @@ check "entrypoint: called after the plugins block" "after" "$(bake_order "$ENTRY
 
 echo "== mutants: of_baked_plugins =="
 bake_mutant() { # <label> <sed-expr> <check-cmd producing "red" when the mutant is caught>
-  local m="$WORK/bake-mut.sh"
+  local m="$WORK/bake-mut.sh" res
   sed "$2" "$BAKE_FN" > "$m"
   if cmp -s "$m" "$BAKE_FN"; then bad "$1: mutant did not apply"; return; fi
-  ( source "$m"; eval "$3" ) | grep -qx red && ok "$1" || bad "$1: survived"
+  # Captured first, never run on the left of `&&`/`||`: bash ignores `set -e` there, even
+  # one set inside bake_run, and whether a nested $(...) escapes that differs between bash
+  # versions (the `|| true` mutant died on 5.2 and survived on the runner, openfathom-meta
+  # of-13 §130.21).
+  res="$( source "$m"; eval "$3" )"
+  if grep -qx red <<<"$res"; then ok "$1"; else bad "$1: survived"; fi
 }
 caught_copy='BH=$(mktemp -d -p "$WORK"); bake_run "$BH" "$BROOT" >/dev/null; [[ -f "$BH/plugins/google/plugin.yaml" ]] && echo green || echo red'
 caught_lock='BH=$(mktemp -d -p "$WORK"); bake_run "$BH" "$BROOT" >/dev/null; [[ -z "$(writable_under "$BH/plugins")" ]] && echo green || echo red'
