@@ -328,6 +328,13 @@ jobs:
           sys.exit(1 if fails else 0)
           PY
           }
+          # openfathom-meta ENG-400 (a): one marker before both scenarios, one count after them
+          # -- the second scenario finds the prefix already warm and writes nothing, so a
+          # per-scenario count would read 0 on a correct entrypoint. Nothing before the
+          # writers writes .pyc (the image sets PYTHONDONTWRITEBYTECODE=1); the count runs
+          # without -xdev because /opt/data, where the launcher's prefix lands (the exec shim
+          # sets HOME=/opt/data), is a VOLUME of the base image, another filesystem.
+          m=/tmp/of-pyc-marker; touch "$m"; sleep 1
           for scen in anthropic openrouter; do
             export HERMES_HOME=/tmp/hh-$scen
             bash docker/stage2-hook.sh > /dev/null 2>&1
@@ -347,6 +354,12 @@ jobs:
             fi
             echo "== $scen"; verify "$scen"
           done
+          n=$( { find / \( -path /proc -o -path /sys \) -prune -o -name '*.pyc' -newer "$m" -print 2>/dev/null || true; } | wc -l)
+          echo "== ENG-400 (a): $n .pyc written by the config writers"
+          if [ "$n" -eq 0 ]; then
+            echo "::error title=ENG-400 bytecode cache not written::the hermes config set calls left no .pyc -- is PYTHONDONTWRITEBYTECODE still unset for them?"
+            exit 1
+          fi
           SH
           docker run --rm --entrypoint bash -v /tmp/of-config-check.sh:/check.sh:ro \
             -v "$PWD/scripts/cloudrun-entrypoint.sh:/ep.sh:ro" of-agent:cloudrun /check.sh
