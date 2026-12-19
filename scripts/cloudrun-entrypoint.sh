@@ -2110,7 +2110,7 @@ PYEOF
 # rewrites the prompt prefix, so the turn after it misses the cache. Its own function so
 # the build-check step runs it inside the image; the test suite checks the call site.
 of_configure_compression() {
-  hermes config set compression.threshold_tokens 150000
+  env -u PYTHONDONTWRITEBYTECODE hermes config set compression.threshold_tokens 150000
 }
 
 # openfathom-meta ENG-261 (2026-11-12): raise the memory tool's character cap from the
@@ -2136,8 +2136,22 @@ of_configure_compression() {
 # (tools/memory_tool_store.py, _add_overflow; deletions still go through), so the Sonda
 # prunes her own profile silently. Measure and prune it BEFORE such a rollback.
 of_configure_memory_limit() {
-  hermes config set memory.memory_char_limit 11000
-  hermes config set memory.user_char_limit 5500
+  env -u PYTHONDONTWRITEBYTECODE hermes config set memory.memory_char_limit 11000
+  env -u PYTHONDONTWRITEBYTECODE hermes config set memory.user_char_limit 5500
+}
+
+# openfathom-meta ENG-400 (a): one line, after the last `hermes config set`, with the count
+# of .pyc in the launcher's bytecode prefix. The VM criterion (the median of the intervals
+# between adjacent calls) is an inference; this line tells "the cache did not take" (0)
+# from "the VM is slow" (>0) without another promotion. The prefix is resolved the way the
+# launcher resolves it (${PYTHONPYCACHEPREFIX:-${XDG_CACHE_HOME:-$HOME/.cache}/hermes-pycache});
+# if the launcher moves it, this reads 0 and says so -- it never fails the boot. The
+# build-check step of of-build-image.yml runs this same function inside the image and
+# fails on 0.
+of_pycache_report() {
+  local prefix="${PYTHONPYCACHEPREFIX:-${XDG_CACHE_HOME:-$HOME/.cache}/hermes-pycache}" n
+  n="$( { find "$prefix" -name '*.pyc' 2>/dev/null || true; } | wc -l)"
+  echo "[of-pycache] ${n} .pyc in ${prefix} (ENG-400)"
 }
 
 # openfathom-meta ENG-171 (2026-10-17): the primary route -- GLM-5.3 through OpenRouter, a
@@ -2284,9 +2298,26 @@ print("lazy_installs_allowed=" + allowed, "anydoc=" + ("present" if importlib.ut
     # Translate the env-var contract into config.yaml, which is the only input the
     # gateway path actually honors (see the header). Written here, after cont-init's
     # schema migration has already produced config.yaml, and before `hermes gateway
-    # run` reads it. Each call costs one CLI start (~1s) and lands on the cold-start
-    # path -- the reason this only writes keys that were explicitly asked for instead
-    # of setting defaults unconditionally.
+    # run` reads it. Each call costs one CLI start and lands on the cold-start path --
+    # the reason this only writes keys that were explicitly asked for instead of setting
+    # defaults unconditionally.
+    #
+    # openfathom-meta ENG-400 (a): every `hermes config set` in this script runs as
+    # `env -u PYTHONDONTWRITEBYTECODE hermes config set ...`. Without it a call took ~20 s
+    # on the VM (boot of 2026-12-17, Cloud Logging) -- not the ~1 s this comment used to
+    # claim: the launcher exports PYTHONPYCACHEPREFIX (${XDG_CACHE_HOME:-$HOME/.cache}/
+    # hermes-pycache), so the image's __pycache__ is ignored, and upstream's
+    # ENV PYTHONDONTWRITEBYTECODE=1 (Dockerfile) forbids writing the prefix, so every
+    # call recompiled ~1,194 modules. Unsetting it for these calls only lets the first
+    # one warm the prefix (under /opt/data, a tmpfs on the VM: ~28 MB, rebuilt each boot)
+    # and the rest reuse it (6.14 s -> 1.71 s per call, measured locally). A full prefix
+    # or an unwritable one is not fatal: Python ignores the OSError of a bytecode write.
+    # What changes for the gateway: it keeps PYTHONDONTWRITEBYTECODE=1 and writes no
+    # bytecode, but `hermes gateway run` goes through the same launcher, so it now LOADS
+    # the .pyc these calls left in the prefix -- a directory its own UID can write
+    # (HERMES_WRITE_SAFE_ROOT=/opt/data). The prefix was always read; it is now populated.
+    # test-cloudrun-entrypoint.sh fails on a call without the prefix, and the build-check
+    # step of of-build-image.yml fails when the writers leave no .pyc inside the image.
     #
     # `hermes config set` failing must be loud: a silently unset provider is exactly
     # the failure this block exists to prevent, and it would resurface as the same
@@ -2294,10 +2325,10 @@ print("lazy_installs_allowed=" + allowed, "anydoc=" + ("present" if importlib.ut
     # already aborts on a non-zero exit; these run before the exec so a failure kills
     # the container instead of serving a gateway that cannot answer.
     if [[ -n "${HERMES_INFERENCE_PROVIDER:-}" ]]; then
-      hermes config set model.provider "${HERMES_INFERENCE_PROVIDER}"
+      env -u PYTHONDONTWRITEBYTECODE hermes config set model.provider "${HERMES_INFERENCE_PROVIDER}"
     fi
     if [[ -n "${HERMES_INFERENCE_MODEL:-}" ]]; then
-      hermes config set model.default "${HERMES_INFERENCE_MODEL}"
+      env -u PYTHONDONTWRITEBYTECODE hermes config set model.default "${HERMES_INFERENCE_MODEL}"
     fi
 
     # No model.max_tokens here since openfathom-meta ENG-316 (2026-11): the line this
@@ -2314,10 +2345,10 @@ print("lazy_installs_allowed=" + allowed, "anydoc=" + ("present" if importlib.ut
     # across the paused-then-resumed conversation pattern this gateway sees.
     # Unconditional -- no deployment of this image benefits from the 5m default
     # over 1h.
-    hermes config set prompt_caching.cache_ttl 1h
+    env -u PYTHONDONTWRITEBYTECODE hermes config set prompt_caching.cache_ttl 1h
 
     if [[ -n "${HERMES_TIMEZONE:-}" ]]; then
-      hermes config set timezone "${HERMES_TIMEZONE}"
+      env -u PYTHONDONTWRITEBYTECODE hermes config set timezone "${HERMES_TIMEZONE}"
     fi
 
     # openfathom-meta ENG-283. The system prompt's date is "Conversation started:",
@@ -2331,7 +2362,7 @@ print("lazy_installs_allowed=" + allowed, "anydoc=" + ("present" if importlib.ut
     # timestamp in the configured timezone, rendered at send time and never
     # persisted, so the current date is in every turn without a tool call.
     # Unconditional: no deployment of this image wants a stale "today".
-    hermes config set gateway.message_timestamps.enabled true
+    env -u PYTHONDONTWRITEBYTECODE hermes config set gateway.message_timestamps.enabled true
 
     # ENG-47 / language-protocol. Unconditional, not env-gated, same reasoning as
     # agent.reasoning_effort below -- there is no deployment of this image where
@@ -2342,7 +2373,7 @@ print("lazy_installs_allowed=" + allowed, "anydoc=" + ("present" if importlib.ut
     # unreachable from config). "pt", not "pt-br" -- SUPPORTED_LANGUAGES carries a
     # single Portuguese catalog and "pt-br"/"pt-pt" both alias to it (agent/i18n.py);
     # the canonical value avoids depending on alias resolution.
-    hermes config set display.language pt
+    env -u PYTHONDONTWRITEBYTECODE hermes config set display.language pt
 
     # ENG-46 / ENG-56 (openfathom-meta BACKLOG). The auxiliary client -- context
     # compression, conversation-title generation -- had NO working provider while the
@@ -2367,10 +2398,10 @@ print("lazy_installs_allowed=" + allowed, "anydoc=" + ("present" if importlib.ut
     # are deliberately the same cheap model, so this is not a behavior change, only the
     # removal of a value that would have gone stale on this exact switch.
     if [[ -n "${HERMES_INFERENCE_PROVIDER:-}" ]]; then
-      hermes config set auxiliary.compression.provider      "${HERMES_INFERENCE_PROVIDER}"
-      hermes config set auxiliary.compression.model         "${HERMES_INFERENCE_MODEL}"
-      hermes config set auxiliary.title_generation.provider "${HERMES_INFERENCE_PROVIDER}"
-      hermes config set auxiliary.title_generation.model    "${HERMES_INFERENCE_MODEL}"
+      env -u PYTHONDONTWRITEBYTECODE hermes config set auxiliary.compression.provider      "${HERMES_INFERENCE_PROVIDER}"
+      env -u PYTHONDONTWRITEBYTECODE hermes config set auxiliary.compression.model         "${HERMES_INFERENCE_MODEL}"
+      env -u PYTHONDONTWRITEBYTECODE hermes config set auxiliary.title_generation.provider "${HERMES_INFERENCE_PROVIDER}"
+      env -u PYTHONDONTWRITEBYTECODE hermes config set auxiliary.title_generation.model    "${HERMES_INFERENCE_MODEL}"
     fi
 
     # openfathom-meta ENG-83. Two real production outages (2026-07-24, HTTP 402 --
@@ -2596,8 +2627,10 @@ PYEOF
     # cannot drive STT -- OpenRouter is chat-only, no transcription endpoint. This is voice
     # INPUT only; audio OUTPUT (tts) is disabled with the generation toolsets above.
     if [[ -n "${GROQ_API_KEY:-}" ]]; then
-      hermes config set stt.provider groq
+      env -u PYTHONDONTWRITEBYTECODE hermes config set stt.provider groq
     fi
+    # openfathom-meta ENG-400 (a): every `hermes config set` of this script ran above.
+    of_pycache_report
 
     # openfathom-meta OF-08: make the OpenFathom skills (openfathom-skills repo) reachable
     # by the SERVICE. They were not, and nobody noticed for five days.

@@ -294,7 +294,8 @@ jobs:
           ext() { awk -v f="$1" '$0 ~ "^"f"\\(\\) \\{" {p=1} p {print} p && /^\}$/ {exit}' /ep.sh; }
           ext of_configure_reasoning_effort > /tmp/re.sh; ext of_configure_openrouter_route > /tmp/or.sh
           ext of_configure_compression > /tmp/cc.sh; ext of_configure_memory_limit > /tmp/ml.sh
-          source /tmp/re.sh; source /tmp/or.sh; source /tmp/cc.sh; source /tmp/ml.sh
+          ext of_pycache_report > /tmp/pr.sh
+          source /tmp/re.sh; source /tmp/or.sh; source /tmp/cc.sh; source /tmp/ml.sh; source /tmp/pr.sh
           verify() { python3 - "$1" <<'PY'
           import sys
           from hermes_cli.config import get_config_path, fast_safe_load
@@ -347,6 +348,23 @@ jobs:
             fi
             echo "== $scen"; verify "$scen"
           done
+          # openfathom-meta ENG-400 (a): the writers above must leave .pyc in the launcher's
+          # bytecode prefix, counted once after both scenarios (the second finds it warm and
+          # writes nothing) by the entrypoint's own of_pycache_report -- the line the VM boot
+          # prints. HOME=/opt/data is the home the exec shim gives the hermes process
+          # (docker/hermes-exec-shim.sh); this shell runs as root with another HOME. A prefix
+          # the launcher moved reads 0 and fails here. Mutant, measured 2026-12-19 on the
+          # 98c17846 image: this branch's entrypoint with the env -u prefix stripped leaves 0
+          # and fails on the count; the branch as shipped leaves N > 0.
+          if ! declare -F of_pycache_report > /dev/null; then
+            echo "::error title=ENG-400 report missing::of_pycache_report is not defined in the entrypoint"; exit 1
+          fi
+          rep="$(HOME=/opt/data of_pycache_report)"; echo "== $rep"
+          n="$(echo "$rep" | sed -n 's/^\[of-pycache\] \([0-9][0-9]*\) \.pyc in .*/\1/p')"
+          if [ -z "$n" ] || [ "$n" -eq 0 ]; then
+            echo "::error title=ENG-400 bytecode cache not written::the hermes config set calls left no .pyc in the prefix -- is PYTHONDONTWRITEBYTECODE still unset for them?"
+            exit 1
+          fi
           SH
           docker run --rm --entrypoint bash -v /tmp/of-config-check.sh:/check.sh:ro \
             -v "$PWD/scripts/cloudrun-entrypoint.sh:/ep.sh:ro" of-agent:cloudrun /check.sh

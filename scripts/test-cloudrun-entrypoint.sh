@@ -1352,6 +1352,49 @@ check "prompt_caching.cache_ttl set to 1h, unconditionally" \
 check "gateway.message_timestamps.enabled set to true, unconditionally" \
   "1" "$(grep -c 'hermes config set gateway.message_timestamps.enabled true' "$ENTRYPOINT")"
 
+# openfathom-meta ENG-400 (a): every `hermes config set` runs with PYTHONDONTWRITEBYTECODE
+# unset, so the launcher's bytecode prefix is written by the first call and reused by the
+# rest (~10.5 s -> ~2.5 s per call measured locally; the VM gain is measured on the first
+# boot after the promotion). Text, not execution: the build-check step of
+# of-build-image.yml runs the writers inside the image and fails when they leave no .pyc.
+# The main assertion is "no call without the prefix"; the count of 14 is secondary and
+# moves, on purpose, when a call is added or removed.
+unprefixed_config_sets() {
+  grep -vE '^[[:space:]]*#' "$1" | grep -F 'hermes config set' \
+    | grep -cvF 'env -u PYTHONDONTWRITEBYTECODE hermes config set'
+}
+check "every hermes config set call unsets PYTHONDONTWRITEBYTECODE (ENG-400)" \
+  "0" "$(unprefixed_config_sets "$ENTRYPOINT")"
+check "the prefixed hermes config set calls are the 14 of ENG-400" \
+  "14" "$(grep -vE '^[[:space:]]*#' "$ENTRYPOINT" | grep -cF 'env -u PYTHONDONTWRITEBYTECODE hermes config set')"
+pf_mut="$WORK/prefix-mut.sh"
+sed 's/^    env -u PYTHONDONTWRITEBYTECODE hermes config set display\.language pt$/    hermes config set display.language pt/' "$ENTRYPOINT" > "$pf_mut"
+if cmp -s "$ENTRYPOINT" "$pf_mut" || ! grep -q '^    hermes config set display\.language pt$' "$pf_mut"; then
+  bad "mutant: one call without the prefix -- did not apply"
+elif [[ "$(unprefixed_config_sets "$pf_mut")" == "0" ]]; then
+  bad "mutant: one call without the prefix -- survived"
+else ok "mutant: one call without the prefix"; fi
+
+# openfathom-meta ENG-400 (a): the [of-pycache] line runs once, after the last
+# `hermes config set` and before the gateway starts, so it counts the prefix the calls left.
+pycache_report_after_calls() { # prints "after" or what is wrong
+  local f="$1" call last gw
+  call="$(grep -nE '^    of_pycache_report$' "$f" | cut -d: -f1)"
+  last="$(grep -vnE '^[[:space:]]*#' "$f" | grep -F 'hermes config set' | tail -1 | cut -d: -f1)"
+  gw="$(grep -nE '^ *(exec )?hermes gateway run' "$f" | head -1 | cut -d: -f1)"
+  if [[ -z "$call" ]]; then echo "no-call"
+  elif [[ "$(echo "$call" | wc -l)" -ne 1 ]]; then echo "called-twice"
+  elif [[ -n "$last" && -n "$gw" && "$call" -gt "$last" && "$call" -lt "$gw" ]]; then echo "after"
+  else echo "misplaced"; fi
+}
+check "the [of-pycache] report runs once, after the last config set, before the gateway (ENG-400)" \
+  "after" "$(pycache_report_after_calls "$ENTRYPOINT")"
+pr_mut="$WORK/pycache-report-mut.sh"
+sed '/^    of_pycache_report$/d' "$ENTRYPOINT" > "$pr_mut"
+if cmp -s "$ENTRYPOINT" "$pr_mut"; then bad "mutant: [of-pycache] call removed -- did not apply"
+elif [[ "$(pycache_report_after_calls "$pr_mut")" == "after" ]]; then bad "mutant: [of-pycache] call removed -- survived"
+else ok "mutant: [of-pycache] call removed"; fi
+
 # openfathom-meta OF-10 task [2]: the API server binds loopback only. On the VM the
 # container shares the host's network stack, so a 0.0.0.0 bind put an endpoint that
 # dispatches agent work on the VM's NIC. Structural check, same reasoning as above; the
@@ -2309,7 +2352,7 @@ check "telegram never shows the reasoning a mandatory-reasoning model produces" 
 check "compression and title_generation move to the aux pin" \
   "1" "$(grep -c 'for task in ("compression", "title_generation"):' "$ENTRYPOINT")"
 none_line=$(grep -n '^    of_configure_reasoning_effort$' "$ENTRYPOINT" | cut -d: -f1)
-aux_line=$(grep -n '^      hermes config set auxiliary.title_generation.model ' "$ENTRYPOINT" | cut -d: -f1)
+aux_line=$(grep -nE '^      (env -u PYTHONDONTWRITEBYTECODE )?hermes config set auxiliary\.title_generation\.model ' "$ENTRYPOINT" | cut -d: -f1)
 call_line=$(grep -n '^    of_configure_openrouter_route$' "$ENTRYPOINT" | cut -d: -f1)
 check "the route is configured after the global reasoning effort" \
   "1" "$([[ -n "$none_line" && -n "$call_line" && "$call_line" -gt "$none_line" ]] && echo 1 || echo 0)"
@@ -2341,8 +2384,17 @@ check "the memory-limit writer is called right after the compression writer (ENG
 # built image and asserts what the resolver reads (the proof that executes).
 # ---------------------------------------------------------------------------
 echo "== structural: ENG-171 the effort is a string, and the display flag is pinned =="
-check "the old null-writing line is gone" \
-  "0" "$(grep -c '^    hermes config set agent.reasoning_effort none$' "$ENTRYPOINT")"
+# ENG-400 (a): the pattern tolerates the env -u prefix every call now carries, so the old
+# line coming back in the new form is still caught (the mutant below proves it).
+null_effort_lines() { grep -cE '^ *(env -u PYTHONDONTWRITEBYTECODE )?hermes config set agent\.reasoning_effort none$' "$1"; }
+check "the old null-writing line is gone" "0" "$(null_effort_lines "$ENTRYPOINT")"
+ne_mut="$WORK/null-effort-mut.sh"
+sed 's/^    of_configure_reasoning_effort$/    env -u PYTHONDONTWRITEBYTECODE hermes config set agent.reasoning_effort none\n&/' "$ENTRYPOINT" > "$ne_mut"
+if cmp -s "$ENTRYPOINT" "$ne_mut" || ! grep -q '^    env -u PYTHONDONTWRITEBYTECODE hermes config set agent.reasoning_effort none$' "$ne_mut"; then
+  bad "mutant: old null-writing line back with the prefix -- did not apply"
+elif [[ "$(null_effort_lines "$ne_mut")" == "0" ]]; then
+  bad "mutant: old null-writing line back with the prefix -- survived"
+else ok "mutant: old null-writing line back with the prefix"; fi
 check "the effort is written as the string medium" \
   "1" "$(grep -c '_set_nested(cfg, "agent.reasoning_effort", "medium")' "$ENTRYPOINT")"
 check "the Gemini fallback is not pinned off (its native adapter separates reasoning)" \
