@@ -1354,7 +1354,8 @@ check "gateway.message_timestamps.enabled set to true, unconditionally" \
 
 # openfathom-meta ENG-400 (a): every `hermes config set` runs with PYTHONDONTWRITEBYTECODE
 # unset, so the launcher's bytecode prefix is written by the first call and reused by the
-# rest (~20 s -> a few s per call on the VM). Text, not execution: the build-check step of
+# rest (~10.5 s -> ~2.5 s per call measured locally; the VM gain is measured on the first
+# boot after the promotion). Text, not execution: the build-check step of
 # of-build-image.yml runs the writers inside the image and fails when they leave no .pyc.
 # The main assertion is "no call without the prefix"; the count of 14 is secondary and
 # moves, on purpose, when a call is added or removed.
@@ -1373,6 +1374,26 @@ if cmp -s "$ENTRYPOINT" "$pf_mut" || ! grep -q '^    hermes config set display\.
 elif [[ "$(unprefixed_config_sets "$pf_mut")" == "0" ]]; then
   bad "mutant: one call without the prefix -- survived"
 else ok "mutant: one call without the prefix"; fi
+
+# openfathom-meta ENG-400 (a): the [of-pycache] line runs once, after the last
+# `hermes config set` and before the gateway starts, so it counts the prefix the calls left.
+pycache_report_after_calls() { # prints "after" or what is wrong
+  local f="$1" call last gw
+  call="$(grep -nE '^    of_pycache_report$' "$f" | cut -d: -f1)"
+  last="$(grep -vnE '^[[:space:]]*#' "$f" | grep -F 'hermes config set' | tail -1 | cut -d: -f1)"
+  gw="$(grep -nE '^ *(exec )?hermes gateway run' "$f" | head -1 | cut -d: -f1)"
+  if [[ -z "$call" ]]; then echo "no-call"
+  elif [[ "$(echo "$call" | wc -l)" -ne 1 ]]; then echo "called-twice"
+  elif [[ -n "$last" && -n "$gw" && "$call" -gt "$last" && "$call" -lt "$gw" ]]; then echo "after"
+  else echo "misplaced"; fi
+}
+check "the [of-pycache] report runs once, after the last config set, before the gateway (ENG-400)" \
+  "after" "$(pycache_report_after_calls "$ENTRYPOINT")"
+pr_mut="$WORK/pycache-report-mut.sh"
+sed '/^    of_pycache_report$/d' "$ENTRYPOINT" > "$pr_mut"
+if cmp -s "$ENTRYPOINT" "$pr_mut"; then bad "mutant: [of-pycache] call removed -- did not apply"
+elif [[ "$(pycache_report_after_calls "$pr_mut")" == "after" ]]; then bad "mutant: [of-pycache] call removed -- survived"
+else ok "mutant: [of-pycache] call removed"; fi
 
 # openfathom-meta OF-10 task [2]: the API server binds loopback only. On the VM the
 # container shares the host's network stack, so a 0.0.0.0 bind put an endpoint that

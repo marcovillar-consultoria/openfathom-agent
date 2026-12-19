@@ -2140,6 +2140,20 @@ of_configure_memory_limit() {
   env -u PYTHONDONTWRITEBYTECODE hermes config set memory.user_char_limit 5500
 }
 
+# openfathom-meta ENG-400 (a): one line, after the last `hermes config set`, with the count
+# of .pyc in the launcher's bytecode prefix. The VM criterion (the median of the intervals
+# between adjacent calls) is an inference; this line tells "the cache did not take" (0)
+# from "the VM is slow" (>0) without another promotion. The prefix is resolved the way the
+# launcher resolves it (${PYTHONPYCACHEPREFIX:-${XDG_CACHE_HOME:-$HOME/.cache}/hermes-pycache});
+# if the launcher moves it, this reads 0 and says so -- it never fails the boot. The
+# build-check step of of-build-image.yml runs this same function inside the image and
+# fails on 0.
+of_pycache_report() {
+  local prefix="${PYTHONPYCACHEPREFIX:-${XDG_CACHE_HOME:-$HOME/.cache}/hermes-pycache}" n
+  n="$( { find "$prefix" -name '*.pyc' 2>/dev/null || true; } | wc -l)"
+  echo "[of-pycache] ${n} .pyc in ${prefix} (ENG-400)"
+}
+
 # openfathom-meta ENG-171 (2026-10-17): the primary route -- GLM-5.3 through OpenRouter, a
 # trial on 2026-10-17 and the primary since openfathom-meta ADR-077 -- and OpenRouter by
 # default falls back to ANY host serving the model -- Chinese hosts included -- while the
@@ -2615,6 +2629,8 @@ PYEOF
     if [[ -n "${GROQ_API_KEY:-}" ]]; then
       env -u PYTHONDONTWRITEBYTECODE hermes config set stt.provider groq
     fi
+    # openfathom-meta ENG-400 (a): every `hermes config set` of this script ran above.
+    of_pycache_report
 
     # openfathom-meta OF-08: make the OpenFathom skills (openfathom-skills repo) reachable
     # by the SERVICE. They were not, and nobody noticed for five days.
