@@ -1518,6 +1518,12 @@ check "header present" \
 # core schema still says it does; the block is where the Sonda learns the real route.
 check "documents are routed to extract_document_text (ENG-332)" \
   "1" "$(grep -c '^Documentos anexados .*extract_document_text' <<<"$out")"
+# openfathom-meta ENG-332: since 2026-12-17 the plugin also vetoes read_file on .docx/.xlsx, so the
+# line must say so, and the old sentence (which named only PDF and legacy Office) must be gone.
+check "documents line names the .docx/.xlsx veto (ENG-332)" \
+  "1" "$(grep -c 'Nesta imagem o read_file recusa .docx e .xlsx e não converte PDF nem Office legado.' <<<"$out")"
+check "documents line no longer carries the pre-veto sentence" \
+  "0" "$(grep -c 'O read_file não converte PDF nem Office legado nesta imagem.' <<<"$out")"
 check "no document-reader delivered -> no documents line (the block claims no tool it lacks)" \
   "0" "$(run_caps_no_plugins | grep -c '^Documentos anexados')"
 check "toolset-free skill listed as available" \

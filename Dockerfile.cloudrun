@@ -98,8 +98,10 @@ RUN chmod +x /opt/hermes/scripts/cloudrun-entrypoint.sh
 # extensions (ANYDOC_EXTENSIONS of tools/read_extract.py, which upstream moved to
 # tools/builtin/files/extract.py on 2026-12-11: .doc .docm .ppt .pps .pot
 # .pptx .pptm .ppsx .ppsm .xls .xlsm .xlsb .odt .ods .odp .rtf .epub); the plugin
-# reads only PDF/DOCX/XLSX and archives. NOT fixed here: read_file's own stdlib DOCX/XLSX extraction
-# (the same module, core), which no allowed file can reach -- that went upstream.
+# reads only PDF/DOCX/XLSX and archives. read_file's own stdlib DOCX/XLSX extraction (the same
+# module, core) is out of reach of any allowed file; the document-reader plugin vetoes read_file
+# on .docx/.xlsx through core's pre_tool_call hook instead (in production since 2026-12-17), and
+# the fix itself went upstream.
 # `uv pip uninstall` of an absent package exits 0, so the import check after it is
 # what fails the build if a sync renames or drops the package.
 RUN set -eu; \

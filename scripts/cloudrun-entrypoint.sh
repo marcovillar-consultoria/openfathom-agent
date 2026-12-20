@@ -1988,11 +1988,13 @@ lines = [
 ]
 # openfathom-meta ENG-332: this image has no firecrawl-anydoc, so read_file returns a
 # .pdf as a binary file while its schema (core) still advertises PDF, hence this line --
-# written only when the plugin that does read documents was delivered this boot.
+# written only when the plugin that does read documents was delivered this boot. That plugin also
+# vetoes read_file on .docx/.xlsx (core's pre_tool_call hook, ENG-332, in production since
+# 2026-12-17), so the line names that refusal too.
 if os.environ.get("OF_DOC_READER_PRESENT") == "1":
     lines.append(
         "Documentos anexados (PDF, DOCX, XLSX e arquivos compactados): leia com extract_document_text. "
-        "O read_file não converte PDF nem Office legado nesta imagem.")
+        "Nesta imagem o read_file recusa .docx e .xlsx e não converte PDF nem Office legado.")
 lines += [
     "",
     "Disponíveis:",
