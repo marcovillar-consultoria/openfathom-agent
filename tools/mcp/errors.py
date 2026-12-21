@@ -148,8 +148,8 @@ class NonMcpEndpointError(ConnectionError):
 
 class McpCredentialsRejectedError(ConnectionError):
     """An HTTP MCP server answered 401/403 to a connect carrying the credentials Hermes sends as
-    configured headers (no ``auth: oauth``). Every attempt with the same headers gets the same
-    answer, so the server parks until they change."""
+    configured headers, or 401 to one carrying none (no ``auth: oauth`` either way). Every attempt
+    with the same headers gets the same answer, so the server parks until they change."""
 
     def __init__(self, message: str, status: int):
         super().__init__(message)
@@ -202,6 +202,13 @@ def _tools_call_id(request):
     return rid if isinstance(rid, (int, str)) else None
 
 
+async def _clear_prior_rpc_status(request) -> None:
+    """An OAuth resend can run without returning headers to the response hook."""
+    statuses = _TOOL_CALL_STATUSES.get()
+    if statuses and (rid := _tools_call_id(request)) is not None:
+        statuses.pop(rid, None)
+
+
 def _make_http_rejection_recorder(sink: dict):
     """httpx response hook for the owned Streamable HTTP client: remembers the last 4xx/5xx the server
     sent (status, method, URL, head of the body). mcp >= 2.0 folds a non-2xx whose body it cannot
@@ -252,17 +259,20 @@ def _describe_http_failure(exc: BaseException, rejection: dict) -> str:
     return f"{text} ({detail})"
 
 
-def _credentials_rejected_error(server_name: str, rejection: dict) -> Optional[McpCredentialsRejectedError]:
-    """The error for a 401/403 the recorder saw on a header-authenticated connect, else None. Header
-    values never reach the text."""
+def _credentials_rejected_error(server_name: str, rejection: dict, *,
+                                sent: bool = True) -> Optional[McpCredentialsRejectedError]:
+    """The error for a 401/403 the recorder saw on a connect, else None. ``sent`` is False when the
+    connect carried no configured credentials (the server needs some). Header values never reach the text."""
     status = rejection.get("status")
     if status not in (401, 403):
         return None
     method, url, body = rejection["method"], rejection["url"], rejection["body"]
+    what = "credentials rejected" if sent else "authentication required"
+    fix = ("update the Authorization header or token for this server in config.yaml or .env"
+           if sent else "configure OAuth (auth: oauth) or an Authorization header for this server")
     return McpCredentialsRejectedError(
-        f"MCP server '{server_name}': credentials rejected (HTTP {status} from {method} {url}"
-        f"{': ' + body if body else ''}); update the Authorization header or token for this server in "
-        "config.yaml or .env, then run /reload mcp", status=status)
+        f"MCP server '{server_name}': {what} (HTTP {status} from {method} {url}"
+        f"{': ' + body if body else ''}); {fix}, then run /reload mcp", status=status)
 
 
 def _unwrap_exception_group(exc: BaseException) -> BaseException:
