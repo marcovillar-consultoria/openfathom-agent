@@ -1,6 +1,7 @@
 import {
   capabilityScoped,
   hermesApiAs,
+  hermesApiFresh,
   type OwnerScope,
   type ProfileScope,
   profileScoped,
@@ -17,7 +18,7 @@ import { openTalkOverTap, TalkOverHold, type TalkOverTap } from '@/lib/voice-tal
  * GPT-Live voice chat: the full-duplex voice frontend that DELEGATES to Hermes.
  *
  * `voice.voice_chat_mode: gpt-live` swaps the chained mic → STT → turn → TTS
- * loop for one OpenAI voice model (`gpt-live-1.1`) that listens and speaks at
+ * loop for one OpenAI voice model (GPT-Live) that listens and speaks at
  * the same time over WebRTC and has no tools of its own. Whenever the user
  * asks for real work it emits `session.delegation.created`; the desktop turns
  * that into an ordinary Hermes turn on the open session and streams the reply
@@ -151,6 +152,8 @@ export interface VoiceLiveStatus {
   voice: string
   /** `voice.greeting`: the voice greets on connect. */
   greeting: boolean
+  /** Available engines in Auto order. Older gateways omit this list. */
+  autoCandidates?: LiveEngineMode[]
   /** Every engine the backend knows, under the talked-to profile's keys. */
   engines: Partial<Record<LiveEngineMode, LiveEngineStatus>>
 }
@@ -230,7 +233,7 @@ export interface VoiceLiveHandlers {
   /** Live voice model asked the backend (Hermes) for help. `context` is the recent
    *  transcript window, newest last — GPT-Live delegations carry no text, while
    *  Gemini Live passes the explicit request/action via `options`. */
-  onDelegation: (delegationId: string, context: LiveTranscriptFragment[], options?: VoiceLiveDelegationOptions) => void
+  onDelegation: (delegationId: string, context: LiveTranscriptFragment[], options?: VoiceLiveDelegationOptions) => Promise<void> | void
   /** Vendor-side error. `fatal` when the session is gone. */
   onError: (message: string, fatal: boolean) => void
   /** `session.closed` arrived (or the transport dropped without it). */
@@ -322,6 +325,9 @@ export function parseVoiceLiveStatus(response: Record<string, unknown>): VoiceLi
 
   return {
     ...top,
+    autoCandidates: Array.isArray(response.auto_candidates)
+      ? response.auto_candidates.filter(isLiveEngineMode)
+      : undefined,
     engines,
     greeting: response.greeting === true,
     mode,
@@ -330,9 +336,12 @@ export function parseVoiceLiveStatus(response: Record<string, unknown>): VoiceLi
 }
 
 /** The talked-to profile's status, or `scope`'s (a Settings page editing another agent). */
-export async function fetchVoiceLiveStatus(scope?: ProfileScope): Promise<null | VoiceLiveStatus> {
+export async function fetchVoiceLiveStatus(
+  scope?: ProfileScope,
+  { fresh = false }: { fresh?: boolean } = {}
+): Promise<null | VoiceLiveStatus> {
   try {
-    const response = await hermesApi<{ ok: boolean } & Record<string, unknown>>({
+    const response = await (fresh ? hermesApiFresh : hermesApi)<{ ok: boolean } & Record<string, unknown>>({
       ...(scope === undefined ? profileScoped() : capabilityScoped(scope)),
       path: '/api/audio/voice-live/status'
     })
@@ -454,7 +463,11 @@ export function chunkForCommentary(text: string, limit = APPEND_CHAR_LIMIT): str
   return chunks
 }
 
-/** Seed history for a new Live session from the chat transcript (text turns only). */
+/** Seed history for a new Live session from the chat transcript (text turns only):
+ *  the newest turns that fit the budget. A turn too long for what is left is
+ *  skipped, not the end of the seed, so older turns still fill the rest. */
+export const HISTORY_GAP_NOTE = '[a longer turn after this one is left out]'
+
 export function toLiveHistory(
   turns: Array<{ role: 'assistant' | 'user'; text: string }>,
   maxMessages = 24,
@@ -462,18 +475,29 @@ export function toLiveHistory(
 ): LiveHistoryMessage[] {
   const out: LiveHistoryMessage[] = []
   let budget = maxChars
+  // A turn too long for the remaining budget is skipped so older turns still fit; the
+  // older turn kept next says so, so the voice never reads the two as consecutive.
+  let skipped = false
 
   for (const turn of [...turns].reverse()) {
-    const text = turn.text.replace(/\s+/g, ' ').trim().slice(0, 1_200)
+    const clipped = turn.text.replace(/\s+/g, ' ').trim().slice(0, 1_200)
 
-    if (!text) {
-      continue
-    }
-
-    if (out.length >= maxMessages || budget - text.length < 0) {
+    if (out.length >= maxMessages) {
       break
     }
 
+    if (!clipped) {
+      continue
+    }
+
+    const text = skipped ? `${clipped} ${HISTORY_GAP_NOTE}` : clipped
+
+    if (text.length > budget) {
+      skipped = out.length > 0
+      continue
+    }
+
+    skipped = false
     budget -= text.length
     out.unshift({
       content: [{ text, type: turn.role === 'assistant' ? 'output_text' : 'input_text' }],
@@ -566,11 +590,14 @@ export class VoiceLiveSession implements VoiceLiveTransport {
   /** How far the call's clock runs behind wall time, from the least-delayed event seen so far. */
   private clockLagMs: null | number = null
   /** Results wait here while the voice is still voicing the previous one (voice-live-commentary.ts). */
-  private readonly commentary = new LiveCommentaryQueue((delegationId, content) => {
-    this.relaying = true
-    this.relayFromMs = this.callClockNow()
-    this.appendCommentary(delegationId, content)
-  })
+  private readonly commentary = new LiveCommentaryQueue(
+    (delegationId, content) => {
+      this.relaying = true
+      this.relayFromMs = this.callClockNow()
+      this.appendCommentary(delegationId, content)
+    },
+    () => this.utterances.pending
+  )
   sessionId: null | string = null
   /** A call on Nous credits: the gateway session the backend ends at hang-up (`release_id` in the
    *  session answer; `handleStarted` replaces `sessionId` with the vendor's own id). Cleared once
@@ -588,6 +615,7 @@ export class VoiceLiveSession implements VoiceLiveTransport {
     this.owner = owner
     this.utterances = new LiveUtteranceHold({
       activeDelegationId: () => this.activeDelegationId,
+      asideExpired: () => this.commentary.clear(),
       contextWindow: () => this.contextWindow(),
       delegationRecovered: id => this.delegationOpened(id),
       finalized: () => this.finalized,
@@ -969,6 +997,7 @@ export class VoiceLiveSession implements VoiceLiveTransport {
   }
 
   dropQueuedSpeech(): void {
+    this.utterances.releaseAsides()
     this.commentary.clear()
   }
 
