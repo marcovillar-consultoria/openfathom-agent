@@ -1894,8 +1894,13 @@ of_soul_capabilities_block() {
     # openfathom-meta ENG-395: PPTX is named only from the version that reads it (2.1.0).
     doc_reader_version="$(sed -n 's/^version:[[:space:]]*//p' "${of_plugins_dir}/document-reader/plugin.yaml" | head -n 1)"
   fi
-  # openfathom-meta ENG-433: the audio-by-URL line is true only while that plugin was delivered.
-  [[ -n "${of_plugins_dir:-}" && -f "${of_plugins_dir}/audio-url-transcript/plugin.yaml" ]] && audio_url=1
+  # openfathom-meta ENG-433: the audio-by-URL line is true only while that plugin was delivered
+  # AND speech-to-text is Gemini: the tool refuses any other provider, so with GROQ_API_KEY back
+  # (the rollback of the voice switch) the line would advertise a tool that cannot run.
+  if [[ -n "${of_plugins_dir:-}" && -f "${of_plugins_dir}/audio-url-transcript/plugin.yaml" ]] \
+    && [[ "$(of_stt_provider)" == gemini ]]; then
+    audio_url=1
+  fi
   OF_DOC_READER_PRESENT="$doc_reader" OF_DOC_READER_VERSION="$doc_reader_version" \
     OF_AUDIO_URL_PRESENT="$audio_url" python3 - "$dir" "${of_disabled_toolsets[@]}" <<'PYEOF'
 import os
@@ -2018,8 +2023,8 @@ if os.environ.get("OF_DOC_READER_PRESENT") == "1":
 # openfathom-meta ENG-433: written only when the audio-url-transcript plugin was delivered.
 if os.environ.get("OF_AUDIO_URL_PRESENT") == "1":
     lines.append(
-        "Áudio por URL (podcast, aula gravada): transcreva com transcribe_audio_url; cada URL pede "
-        "o aprovo do Tech Lead no Telegram. Notas de voz já chegam transcritas.")
+        "Áudio por URL, no Telegram (podcast, aula gravada): transcreva com transcribe_audio_url; "
+        "cada URL pede o aprovo do Tech Lead. Notas de voz já chegam transcritas.")
 lines += [
     "",
     "Disponíveis:",
@@ -2044,6 +2049,14 @@ of_stt_provider() {
   elif [[ -n "${GEMINI_API_KEY:-}" ]]; then
     echo gemini
   fi
+}
+
+# Writes the provider of_stt_provider chose into config.yaml; with none, writes nothing.
+of_stt_configure() {
+  local provider
+  provider="$(of_stt_provider)"
+  [[ -n "$provider" ]] || return 0
+  env -u PYTHONDONTWRITEBYTECODE hermes config set stt.provider "$provider"
 }
 
 of_write_soul() {
@@ -2668,10 +2681,7 @@ PYEOF
     # cannot drive STT -- OpenRouter is chat-only, no transcription endpoint. This is voice
     # INPUT only; audio OUTPUT (tts) is disabled with the generation toolsets above.
     # openfathom-meta ENG-433: without GROQ_API_KEY, Gemini (of_stt_provider, above).
-    of_stt="$(of_stt_provider)"
-    if [[ -n "$of_stt" ]]; then
-      env -u PYTHONDONTWRITEBYTECODE hermes config set stt.provider "$of_stt"
-    fi
+    of_stt_configure
     # openfathom-meta ENG-400 (a): every `hermes config set` of this script ran above.
     of_pycache_report
 
