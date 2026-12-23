@@ -1552,6 +1552,119 @@ else
   bad "capabilities mutant did not apply -- a mutant that does not mutate proves nothing"
 fi
 
+# openfathom-meta ENG-395 / ENG-433: the PPTX in the documents line follows the delivered
+# document-reader's version, and the audio-by-URL line follows the audio-url-transcript plugin.
+echo "== case: of_soul_capabilities_block names PPTX and audio by URL only when delivered =="
+# The audio line also reads of_stt_provider (defined after this block in the entrypoint).
+STT_FN0="$WORK/stt0.sh"
+awk '/^of_stt_provider\(\) \{/{p=1} p{print} p&&/^\}$/{exit}' "$ENTRYPOINT" > "$STT_FN0"
+grep -q "of_stt_provider() {" "$STT_FN0" || { echo "FATAL: of_stt_provider extraction failed" >&2; exit 1; }
+# shellcheck disable=SC1090
+source "$STT_FN0"
+caps_with() { # caps_with <document-reader version or "-" for none> <audio: 1|0> [stt key: gemini|groq|none]
+  local d stt="${3:-gemini}"; d="$(mktemp -d -p "$WORK")"
+  mkdir -p "$d/document-reader"
+  if [[ "$1" == "-" ]]; then printf 'name: document-reader\n' > "$d/document-reader/plugin.yaml"
+  else printf 'name: document-reader\nversion: %s\n' "$1" > "$d/document-reader/plugin.yaml"; fi
+  if [[ "$2" == 1 ]]; then mkdir -p "$d/audio-url-transcript"; printf 'name: audio-url-transcript\n' > "$d/audio-url-transcript/plugin.yaml"; fi
+  ( set -euo pipefail; unset GROQ_API_KEY GEMINI_API_KEY
+    case "$stt" in gemini) export GEMINI_API_KEY=k ;; groq) export GROQ_API_KEY=g GEMINI_API_KEY=k ;; esac
+    of_skills_dir="$CAPS_HOME" of_plugins_dir="$d" of_soul_capabilities_block )
+}
+PPTX_LINE='^Documentos anexados (PDF, DOCX, XLSX, PPTX e arquivos compactados): leia com extract_document_text\.'
+OLD_LINE='^Documentos anexados (PDF, DOCX, XLSX e arquivos compactados): leia com extract_document_text\.'
+AUDIO_LINE='^Áudio por URL, no Telegram (podcast, aula gravada): transcreva com transcribe_audio_url; cada URL pede o aprovo do Tech Lead\. Notas de voz já chegam transcritas\.$'
+check "document-reader 2.1.0 -> the line names PPTX" "1" "$(caps_with 2.1.0 0 | grep -c "$PPTX_LINE")"
+check "document-reader 2.10.0 -> PPTX (numeric, not string, comparison)" "1" "$(caps_with 2.10.0 0 | grep -c "$PPTX_LINE")"
+check "document-reader 3.0.0 -> PPTX" "1" "$(caps_with 3.0.0 0 | grep -c "$PPTX_LINE")"
+check "document-reader 2.0.9 -> the line as before, no PPTX" "1" "$(caps_with 2.0.9 0 | grep -c "$OLD_LINE")"
+check "document-reader with no version -> the line as before" "1" "$(caps_with - 0 | grep -c "$OLD_LINE")"
+check "document-reader with an unreadable version -> the line as before" "1" "$(caps_with 'two' 0 | grep -c "$OLD_LINE")"
+check "document-reader quoted \"2.1.0\" -> PPTX" "1" "$(caps_with '"2.1.0"' 0 | grep -c "$PPTX_LINE")"
+check "audio-url-transcript delivered -> the audio line" "1" "$(caps_with 2.1.0 1 | grep -c "$AUDIO_LINE")"
+check "audio-url-transcript absent -> no audio line" "0" "$(caps_with 2.1.0 0 | grep -c '^Áudio por URL')"
+check "audio-url-transcript with GROQ_API_KEY back (the voice rollback) -> no audio line" \
+  "0" "$(caps_with 2.1.0 1 groq | grep -c '^Áudio por URL')"
+check "audio-url-transcript with no STT key -> no audio line" "0" "$(caps_with 2.1.0 1 none | grep -c '^Áudio por URL')"
+check "no plugins at all -> neither line" "0" "$(run_caps_no_plugins | grep -c -E '^Áudio por URL|PPTX')"
+
+echo "== MUTANT: of_soul_capabilities_block names PPTX for any document-reader version =="
+sed 's|    return m is not None and tuple(int(g) for g in m.groups()) >= want|    return True|' "$CAPS_FN" > "$WORK/caps-ver-mut.sh"
+if grep -q '^    return True$' "$WORK/caps-ver-mut.sh"; then
+  ver_out="$( ( set -euo pipefail
+    # shellcheck disable=SC1090
+    source "$WORK/caps-ver-mut.sh"
+    caps_with 2.0.9 0 ) )"
+  check "version gate removed -> 2.0.9 now claims PPTX (proves the gate is load-bearing)" \
+    "1" "$(grep -c "$PPTX_LINE" <<<"$ver_out")"
+else
+  bad "version mutant did not apply -- a mutant that does not mutate proves nothing"
+fi
+# shellcheck disable=SC1090
+source "$CAPS_FN"   # the unmutated function again, for anything below
+
+# ---------------------------------------------------------------------------
+# of_stt_provider (openfathom-meta ENG-433). Groq first, so taking GROQ_API_KEY out of the
+# VM is the switch to Gemini and putting it back is the rollback, on the same image.
+# ---------------------------------------------------------------------------
+echo "== case: of_stt_provider =="
+STT_FN="$WORK/stt.sh"
+awk '/^of_stt_provider\(\) \{/{p=1} p{print} p&&/^\}$/{exit}' "$ENTRYPOINT" > "$STT_FN"
+grep -q "of_stt_provider() {" "$STT_FN" || { echo "FATAL: of_stt_provider extraction failed" >&2; exit 1; }
+stt_with() { # stt_with <stt-function-file> <groq key> <gemini key>
+  ( set -euo pipefail; unset GROQ_API_KEY GEMINI_API_KEY
+    # shellcheck disable=SC1090
+    source "$1"
+    [[ -n "$2" ]] && export GROQ_API_KEY="$2"
+    [[ -n "$3" ]] && export GEMINI_API_KEY="$3"
+    of_stt_provider )
+}
+check "both keys -> groq (the rollback works on this image)" "groq" "$(stt_with "$STT_FN" g k)"
+check "only GROQ_API_KEY -> groq" "groq" "$(stt_with "$STT_FN" g '')"
+check "only GEMINI_API_KEY -> gemini" "gemini" "$(stt_with "$STT_FN" '' k)"
+check "neither key -> nothing (core's default stays)" "" "$(stt_with "$STT_FN" '' '')"
+# of_stt_configure RUNS, against a stub `hermes` on PATH that records its argv.
+STT_CFG="$WORK/stt-cfg.sh"
+awk '/^of_stt_configure\(\) \{/{p=1} p{print} p&&/^\}$/{exit}' "$ENTRYPOINT" > "$STT_CFG"
+grep -q "of_stt_configure() {" "$STT_CFG" || { echo "FATAL: of_stt_configure extraction failed" >&2; exit 1; }
+STT_BIN="$WORK/stt-bin"; mkdir -p "$STT_BIN"
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "%s/hermes.calls"\n' "$STT_BIN" > "$STT_BIN/hermes"; chmod +x "$STT_BIN/hermes"
+stt_configure_with() { # stt_configure_with <configure-function-file> <groq key> <gemini key> -> the hermes calls
+  rm -f "$STT_BIN/hermes.calls"
+  ( set -euo pipefail; unset GROQ_API_KEY GEMINI_API_KEY; PATH="$STT_BIN:$PATH"
+    # shellcheck disable=SC1090
+    source "$STT_FN"; source "$1"
+    [[ -n "$2" ]] && export GROQ_API_KEY="$2"
+    [[ -n "$3" ]] && export GEMINI_API_KEY="$3"
+    of_stt_configure )
+  cat "$STT_BIN/hermes.calls" 2>/dev/null || true
+}
+check "of_stt_configure with only GEMINI_API_KEY sets gemini" "config set stt.provider gemini" "$(stt_configure_with "$STT_CFG" '' k)"
+check "of_stt_configure with both keys sets groq" "config set stt.provider groq" "$(stt_configure_with "$STT_CFG" g k)"
+check "of_stt_configure with neither key calls nothing" "" "$(stt_configure_with "$STT_CFG" '' '')"
+check "the boot calls of_stt_configure" "1" "$(grep -c '^    of_stt_configure$' "$ENTRYPOINT")"
+check "the call site no longer pins groq by itself" \
+  "0" "$(grep -c 'hermes config set stt.provider groq$' "$ENTRYPOINT")"
+echo "== MUTANT: of_stt_configure ignores of_stt_provider =="
+sed 's|  provider="\$(of_stt_provider)"|  provider=groq|' "$STT_CFG" > "$WORK/stt-cfg-mut.sh"
+if grep -q '^  provider=groq$' "$WORK/stt-cfg-mut.sh"; then
+  check "provider hard-wired -> only GEMINI_API_KEY now sets groq (the call is what the test reads)" \
+    "config set stt.provider groq" "$(stt_configure_with "$WORK/stt-cfg-mut.sh" '' k)"
+else
+  bad "stt configure mutant did not apply -- a mutant that does not mutate proves nothing"
+fi
+
+echo "== MUTANT: of_stt_provider with Gemini first =="
+# Both branches swap (condition and echo), through a placeholder: the real inversion of the order.
+sed -e 's|GROQ_API_KEY|__A__|; s|GEMINI_API_KEY|GROQ_API_KEY|; s|__A__|GEMINI_API_KEY|' \
+    -e 's|echo groq$|echo __B__|; s|echo gemini$|echo groq|; s|echo __B__$|echo gemini|' "$STT_FN" > "$WORK/stt-mut.sh"
+if grep -q '^  if \[\[ -n "\${GEMINI_API_KEY:-}" \]\]; then$' "$WORK/stt-mut.sh" && grep -q '^    echo gemini$' "$WORK/stt-mut.sh"; then
+  check "order inverted -> both keys now give gemini, and the rollback by key would not work" \
+    "gemini" "$(stt_with "$WORK/stt-mut.sh" g k)"
+else
+  bad "stt order mutant did not apply -- a mutant that does not mutate proves nothing"
+fi
+
 # ---------------------------------------------------------------------------
 # of_skills_inbox_genuine_dirs (openfathom-meta ENG-88) -- the Dogma 5 review-queue
 # discriminator. Extracted standalone, same style as of_skill_usage_report above.

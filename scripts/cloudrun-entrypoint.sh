@@ -1888,9 +1888,21 @@ of_soul_capabilities_block() {
   fi
   # ENG-332: the documents line below is true only while the document-reader plugin
   # was delivered this boot (of_plugins_fetch runs before this); otherwise it is left out.
-  local doc_reader=""
-  [[ -n "${of_plugins_dir:-}" && -f "${of_plugins_dir}/document-reader/plugin.yaml" ]] && doc_reader=1
-  OF_DOC_READER_PRESENT="$doc_reader" python3 - "$dir" "${of_disabled_toolsets[@]}" <<'PYEOF'
+  local doc_reader="" doc_reader_version="" audio_url=""
+  if [[ -n "${of_plugins_dir:-}" && -f "${of_plugins_dir}/document-reader/plugin.yaml" ]]; then
+    doc_reader=1
+    # openfathom-meta ENG-395: PPTX is named only from the version that reads it (2.1.0).
+    doc_reader_version="$(sed -n 's/^version:[[:space:]]*//p' "${of_plugins_dir}/document-reader/plugin.yaml" | head -n 1)"
+  fi
+  # openfathom-meta ENG-433: the audio-by-URL line is true only while that plugin was delivered
+  # AND speech-to-text is Gemini: the tool refuses any other provider, so with GROQ_API_KEY back
+  # (the rollback of the voice switch) the line would advertise a tool that cannot run.
+  if [[ -n "${of_plugins_dir:-}" && -f "${of_plugins_dir}/audio-url-transcript/plugin.yaml" ]] \
+    && [[ "$(of_stt_provider)" == gemini ]]; then
+    audio_url=1
+  fi
+  OF_DOC_READER_PRESENT="$doc_reader" OF_DOC_READER_VERSION="$doc_reader_version" \
+    OF_AUDIO_URL_PRESENT="$audio_url" python3 - "$dir" "${of_disabled_toolsets[@]}" <<'PYEOF'
 import os
 import re
 import sys
@@ -1991,10 +2003,28 @@ lines = [
 # written only when the plugin that does read documents was delivered this boot. That plugin also
 # vetoes read_file on .docx/.xlsx (core's pre_tool_call hook, ENG-332, in production since
 # 2026-12-17), so the line names that refusal too.
+#
+# openfathom-meta ENG-395: from document-reader 2.1.0 the same tool reads PowerPoint, so the
+# line names PPTX; an older or unreadable version keeps the line as it was.
+
+
+def version_at_least(text, want):
+    m = re.fullmatch(r"\s*[\"']?(\d+)\.(\d+)\.(\d+)[\"']?\s*", text or "")
+    return m is not None and tuple(int(g) for g in m.groups()) >= want
+
+
 if os.environ.get("OF_DOC_READER_PRESENT") == "1":
+    kinds = ("PDF, DOCX, XLSX, PPTX e arquivos compactados"
+             if version_at_least(os.environ.get("OF_DOC_READER_VERSION"), (2, 1, 0))
+             else "PDF, DOCX, XLSX e arquivos compactados")
     lines.append(
-        "Documentos anexados (PDF, DOCX, XLSX e arquivos compactados): leia com extract_document_text. "
+        f"Documentos anexados ({kinds}): leia com extract_document_text. "
         "Nesta imagem o read_file recusa .docx e .xlsx e não converte PDF nem Office legado.")
+# openfathom-meta ENG-433: written only when the audio-url-transcript plugin was delivered.
+if os.environ.get("OF_AUDIO_URL_PRESENT") == "1":
+    lines.append(
+        "Áudio por URL, no Telegram (podcast, aula gravada): transcreva com transcribe_audio_url; "
+        "cada URL pede o aprovo do Tech Lead. Notas de voz já chegam transcritas.")
 lines += [
     "",
     "Disponíveis:",
@@ -2005,6 +2035,28 @@ lines += [f"- {n} (precisa: {', '.join(m)})" for n, m in unavailable] if unavail
 
 print("\n".join(lines))
 PYEOF
+}
+
+# openfathom-meta ENG-433: the speech-to-text provider, from the keys this boot holds. Groq
+# comes FIRST on purpose: the switch to Gemini is taking GROQ_API_KEY out of the VM's
+# environment (openfathom-infra), and the rollback is putting it back, on this same image.
+# Gemini (gemini-transcribe-1, core's speech/transcription) is the provider without it;
+# GEMINI_API_KEY is already there for the chat fallback. Neither key -> nothing is printed,
+# and the caller leaves core's (lazy) local default, as before ENG-433.
+of_stt_provider() {
+  if [[ -n "${GROQ_API_KEY:-}" ]]; then
+    echo groq
+  elif [[ -n "${GEMINI_API_KEY:-}" ]]; then
+    echo gemini
+  fi
+}
+
+# Writes the provider of_stt_provider chose into config.yaml; with none, writes nothing.
+of_stt_configure() {
+  local provider
+  provider="$(of_stt_provider)"
+  [[ -n "$provider" ]] || return 0
+  env -u PYTHONDONTWRITEBYTECODE hermes config set stt.provider "$provider"
 }
 
 of_write_soul() {
@@ -2628,9 +2680,8 @@ PYEOF
     # to the (lazy) local default instead of a broken groq provider. The OpenRouter key
     # cannot drive STT -- OpenRouter is chat-only, no transcription endpoint. This is voice
     # INPUT only; audio OUTPUT (tts) is disabled with the generation toolsets above.
-    if [[ -n "${GROQ_API_KEY:-}" ]]; then
-      env -u PYTHONDONTWRITEBYTECODE hermes config set stt.provider groq
-    fi
+    # openfathom-meta ENG-433: without GROQ_API_KEY, Gemini (of_stt_provider, above).
+    of_stt_configure
     # openfathom-meta ENG-400 (a): every `hermes config set` of this script ran above.
     of_pycache_report
 
