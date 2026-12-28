@@ -869,7 +869,7 @@ export function localPreviewTarget(rawTarget: string, cwd?: string | null): Prev
   if (/^file:\/\//i.test(raw)) {
     // A URL that does not parse, or encodes a separator, keeps its text undecoded.
     path = fileUrlToNativePath(raw) ?? raw.replace(/^file:\/\//i, '')
-  } else if (!raw.startsWith('/') && !isWindowsAbsolutePath(raw) && cwd) {
+  } else if (!/^(?:\/|~[\\/])/.test(raw) && !isWindowsAbsolutePath(raw) && cwd) {
     path = joinPath(cwd, raw)
   }
 
@@ -906,7 +906,7 @@ export async function prepareRemoteHtmlTarget(
 
 async function enrichPreviewTarget(target: PreviewTarget | null, scope?: DesktopFsSessionScope): Promise<PreviewTarget | null> {
   if (
-    !isDesktopFsRemoteMode() ||
+    !isDesktopFsRemoteMode(scope) ||
     !target ||
     target.kind !== 'file' ||
     target.previewKind === 'image' ||
@@ -938,8 +938,19 @@ async function enrichPreviewTarget(target: PreviewTarget | null, scope?: Desktop
 export async function normalizeOrLocalPreviewTarget(
   rawTarget: string,
   cwd?: string | null,
-  scope?: DesktopFsSessionScope
+  scope?: DesktopFsSessionScope,
+  options?: { includeLocalDirectory?: boolean }
 ): Promise<PreviewTarget | null> {
+  // From a window on this computer, another machine's chat names files this disk either lacks or
+  // holds a different file for: its own gateway answers for them.
+  if (!isDesktopFsRemoteMode() && isDesktopFsRemoteMode(scope)) {
+    const target = localPreviewTarget(rawTarget, cwd)
+
+    if (target?.kind === 'file') {
+      return enrichPreviewTarget(target, scope)
+    }
+  }
+
   try {
     const normalized = await window.hermesDesktop?.normalizePreviewTarget?.(rawTarget, cwd || undefined)
 
@@ -950,6 +961,10 @@ export async function normalizeOrLocalPreviewTarget(
       // that cannot be previewed. A remote backend's paths are not on this
       // machine, so remote mode keeps the fabricated fallback the gateway
       // read resolves later.
+      if (options?.includeLocalDirectory && normalized.previewKind === 'directory' && !isDesktopFsRemoteMode()) {
+        return normalized
+      }
+
       if (normalized.previewKind === 'directory' || normalized.previewKind === 'missing') {
         return isDesktopFsRemoteMode() ? enrichPreviewTarget(localPreviewTarget(rawTarget, cwd), scope) : null
       }
